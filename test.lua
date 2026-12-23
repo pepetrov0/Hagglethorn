@@ -31,12 +31,14 @@ local function Widget(name)
 	return setmetatable(w, { __index = function() return noop end })
 end
 
+local sellItem, sellId = nil, 1
 function CreateFrame(_, name, _, template)
 	-- this template looks its textures up by name
 	assert(name or template ~= "UIPanelButtonTemplate2", "UIPanelButtonTemplate2 needs a name")
 	local f = Widget(name)
 	frames[#frames + 1] = f
 	if name then _G[name] = f end
+	if template == "GameTooltipTemplate" then function f:GetItem() return sellItem, "item:" .. sellId .. ":" .. sellItem end end
 	if template == "UICheckButtonTemplate" then _G[name .. "Text"] = Widget() end
 	if template == "FauxScrollFrameTemplate" then _G[name .. "ScrollBar"] = Widget() end
 	if template == "AuctionSortButtonTemplate" then _G[name .. "Arrow"] = Widget() end
@@ -49,7 +51,7 @@ for i = 1, 3 do _G["AuctionFrameTab" .. i] = Widget() end
 for _, part in ipairs({ "TopLeft", "Top", "TopRight", "BotLeft", "Bot", "BotRight" }) do _G["AuctionFrame" .. part] = Widget() end
 function PanelTemplates_SetNumTabs(f, n) f.numTabs = n end
 
-local log, popup, posted, money, sellItem = {}, nil, nil, 100000, nil
+local log, popup, posted, money = {}, nil, nil, 100000
 DEFAULT_CHAT_FRAME = { AddMessage = function(_, m) log[#log + 1] = m end }
 StaticPopupDialogs = {}
 StaticPopup_Show = function(which, a, b, data) popup = { which = which, data = data } end
@@ -76,15 +78,20 @@ GetAuctionItemClasses = function() return "Weapon", "Trade Goods" end
 GetAuctionItemSubClasses = function() return "Cloth", "Metal" end
 ERR_AUCTION_BID_PLACED, ERR_ITEM_NOT_FOUND = "Bid accepted.", "Item not found."
 strtrim = function(s) return (s:gsub("^%s+", ""):gsub("%s+$", "")) end
-for _, fn in ipairs({ "PanelTemplates_EnableTab", "StaticPopup_Hide", "hooksecurefunc", "FauxScrollFrame_Update",
+for _, fn in ipairs({ "PanelTemplates_EnableTab", "StaticPopup_Hide", "FauxScrollFrame_Update",
 	"FauxScrollFrame_SetOffset", "UIDropDownMenu_Initialize", "UIDropDownMenu_SetWidth", "UIDropDownMenu_SetText",
 	"ClearCursor", "PanelTemplates_TabResize", "FauxScrollFrame_OnVerticalScroll", "MoneyFrame_SetType", "MoneyFrame_Update",
 	"FilterButton_SetType", "PlaySound", "SetCVar" }) do _G[fn] = noop end
+function hooksecurefunc(name, hook)
+	local old = _G[name] or noop
+	-- hook first: the game answers a query later, while the fake house does so at once
+	_G[name] = function(...) hook(...) old(...) end
+end
 FauxScrollFrame_GetOffset = function() return 0 end
 GetCoinTextureString = tostring
 GetMoney = function() return money end
 UnitName = function() return "Me" end
-GetItemInfo = function(name) return name, "item:" .. name, 1, 1, 1, "", "", 20 end
+GetItemInfo = function(name) name = name:gsub("^item:%d+:", "") return name, "item:1:" .. name, 1, 1, 1, "", "", 20 end
 GetItemCount = function() return 40 end
 GetAuctionSellItemInfo = function() if sellItem then return sellItem, "tex", 10, 1 end end
 CalculateAuctionDeposit = function() return 5 end
@@ -92,12 +99,12 @@ ERR_AUCTION_STARTED = "Auction created."
 local listed = {}
 StartAuction = function(...) assert(clicked, "blocked: no click"); posted = { ... }; listed[#listed + 1] = posted end
 GetContainerNumSlots = function(bag) return bag == 0 and 1 or 0 end
-GetContainerItemLink = function() return "Linen Cloth" end
+GetContainerItemLink = function() return "item:1:Linen Cloth" end
 GetContainerItemInfo = function() return "tex", 5, false end
 PickupContainerItem = noop
 ClickAuctionSellItemButton = function() sellItem = "Linen Cloth" end
 
--- the fake house: 2 per page
+-- the fake house: name, count, buyout, owner, item id (1 if left out); 50 per page
 local house, page, queried = {}, 0, false
 CanSendAuctionQuery = function() return true end
 local function Matches()
@@ -119,8 +126,11 @@ GetAuctionItemInfo = function(_, i)
 	local a = Matches()[page * 50 + i]
 	return a[1], "tex", a[2], 1, true, 1, 1, 1, a[3], 0, nil, a[4]
 end
-GetAuctionItemLink = function(_, i) return "item:" .. Matches()[page * 50 + i][1] end
-local bids, lose = {}, false
+GetAuctionItemLink = function(_, i)
+	local a = Matches()[page * 50 + i]
+	return "item:" .. (a[5] or 1) .. ":" .. a[1]
+end
+local bids, lose, mute = {}, false, false
 PlaceAuctionBid = function(_, i, price)
 	assert(clicked, "blocked: no click")
 	local a = Matches()[page * 50 + i]
@@ -131,7 +141,7 @@ end
 
 local ns = {}
 assert(loadfile("Hagglethorn.lua"))("Hagglethorn", ns)
-local driver = frames[1]
+local driver, rival = frames[1], frames[2]
 events = frames[#frames]
 
 -- pricing
@@ -162,7 +172,7 @@ local function Run()
 		local before = #bids
 		driver.scripts.OnUpdate(driver, 0.1)
 		if popup and popup.which == "HAGGLETHORN_BUY" then Accept() end
-		if #bids > before then
+		if #bids > before and not mute then
 			if lose then Fire("UI_ERROR_MESSAGE", ERR_ITEM_NOT_FOUND)
 			else Fire("CHAT_MSG_SYSTEM", ERR_AUCTION_BID_PLACED) end
 		end
@@ -204,7 +214,7 @@ assert(HagglethornBuyButton.enabled)
 Click("HagglethornBuyButton")
 Run()
 assert(#bids == 2 and bids[1][3] + bids[2][3] == 1400)
-assert(log[#log]:find("Bought 15 x item:Copper Ore for 1400.", 1, true))
+assert(log[#log]:find("Bought 15 x item:1:Copper Ore for 1400.", 1, true))
 local function Rows()
 	local out = {}
 	for _, f in ipairs(frames) do
@@ -332,6 +342,159 @@ assert(not driver.shown and not HagglethornCreateButton.enabled)
 AuctionFrameTab5:Click()
 Run()
 assert(HagglethornCreateButton.enabled)
+
+-- same name, different item: separate rows, nothing preselected, and only the picked one is bought
+sellItem = nil
+Fire("NEW_AUCTION_UPDATE")
+AuctionFrameTab4:Click()
+house = { { "Twin Blade", 1, 100, "A", 7 }, { "Twin Blade", 1, 900, "A", 8 } }
+HagglethornSearch:SetText("twin blade")
+HagglethornSearchButton:Click()
+Run()
+assert(#Rows() == 2 and not HagglethornBuyButton.enabled)
+for _, f in ipairs(Rows()) do if f.entry.id == "8" then f:Click() break end end
+HagglethornQuantity:SetNumber(1)
+bids, lose = {}, false
+Click("HagglethornBuyButton")
+Run()
+assert(#bids == 1 and bids[1][5] == 8)
+
+-- and Sell prices against the same item only
+house = { { "Twin Blade", 1, 100, "A", 7 }, { "Twin Blade", 1, 900, "A", 8 } }
+sellItem, sellId = "Twin Blade", 8
+AuctionFrameTab5:Click()
+Run()
+HagglethornSellQuantity:SetNumber(1)
+HagglethornStackSize:SetNumber(1)
+Click("HagglethornCreateButton")
+assert(posted[1] == 891)
+sellItem, sellId = nil, 1
+Fire("NEW_AUCTION_UPDATE")
+
+-- leaving while a bid is out: the answer still counts, and Sell then picks up its slot
+local function Bid(stacks)
+	house = stacks
+	AuctionFrameTab4:Click()
+	HagglethornSearch:SetText("copper ore")
+	HagglethornSearchButton:Click()
+	Run()
+	HagglethornQuantity:SetNumber(1)
+	bids, mute = {}, true
+	Click("HagglethornBuyButton")
+	for _ = 1, 100 do
+		if #bids > 0 then break end
+		driver.scripts.OnUpdate(driver, 0.1)
+		if popup then Accept() end
+	end
+	mute = false
+	assert(#bids == 1)
+end
+Bid({ { "Copper Ore", 5, 400, "A" } })
+local before = #log
+sellItem = "Linen Cloth"
+AuctionFrameTab5:Click()
+assert(driver.shown and #log == before)
+Fire("CHAT_MSG_SYSTEM", ERR_AUCTION_BID_PLACED)
+assert(log[#log]:find("Bought 5 x item:1:Copper Ore for 400.", 1, true))
+house = { { "Linen Cloth", 1, 100, "A" } }
+Run()
+HagglethornSellQuantity:SetNumber(25)
+HagglethornStackSize:SetNumber(10)
+assert(HagglethornCreateButton.enabled)
+
+-- the last full stack goes up while a bid is out: the remainder still gets its turn
+Click("HagglethornCreateButton")
+sellItem = nil
+Bid({ { "Copper Ore", 5, 400, "A" } })
+Fire("AUCTION_MULTISELL_UPDATE", 2, 2)
+Fire("CHAT_MSG_SYSTEM", ERR_AUCTION_BID_PLACED)
+Tick(); Tick()
+assert(popup.which == "HAGGLETHORN_LIST")
+Accept()
+assert(posted[4] == 5 and posted[5] == 1)
+
+-- a bid nobody answers is never called "Nothing bought."
+Bid({ { "Copper Ore", 5, 400, "A" } })
+before = #log
+driver.scripts.OnUpdate(driver, 16)
+assert(not driver.shown and #log == before + 1 and log[#log]:find("No answer for 5 x", 1, true))
+
+-- a search cut short says so in the chat and selects nothing
+house = {}
+for i = 1, 60 do house[i] = { "Copper Ore", 1, 500, "A" } end
+HagglethornSearchButton:Click()
+driver.scripts.OnUpdate(driver, 0.1)
+driver.scripts.OnUpdate(driver, 0.1) -- page 1 read
+CanSendAuctionQuery = function() return true end
+driver.scripts.OnUpdate(driver, 0.1) -- page 2 asked
+CanSendAuctionQuery = function() return false end
+driver.scripts.OnUpdate(driver, 16)
+CanSendAuctionQuery = function() return true end
+assert(not driver.shown and log[#log]:find("did not answer", 1, true) and not HagglethornBuyButton.enabled)
+
+-- another addon's query mid-search never ends up in the results
+house[61] = { "Junk", 1, 1, "A" }
+HagglethornSearchButton:Click()
+for _ = 1, 20 do
+	if not driver.shown then break end
+	driver.scripts.OnUpdate(driver, 0.1)
+	QueryAuctionItems("junk", nil, nil, nil, nil, nil, 0)
+end
+Run()
+local found = {}
+for _, f in ipairs(Rows()) do found[f.entry.name] = f.entry.available end
+assert(found["Copper Ore"] == 60 and not found.Junk)
+
+-- while it goes on, everything that searches is off and says why
+local function Quiet() while rival.shown do rival.scripts.OnUpdate(rival, 0.5) end end
+assert(rival.shown and not HagglethornSearchButton.enabled and not HagglethornBuyButton.enabled)
+local tip
+GameTooltip = Widget()
+function GameTooltip:SetText(t) tip = t end
+HagglethornSearchButton.scripts.OnEnter(HagglethornSearchButton)
+assert(tip:find("Another addon", 1, true))
+HagglethornSearch.scripts.OnEnterPressed()
+assert(not driver.shown)
+Quiet()
+assert(HagglethornSearchButton.enabled and HagglethornBuyButton.enabled)
+
+-- Sell waits, then checks the price by itself
+QueryAuctionItems("junk", nil, nil, nil, nil, nil, 0)
+sellItem = "Linen Cloth"
+house = { { "Linen Cloth", 1, 100, "A" } }
+AuctionFrameTab5:Click()
+assert(not driver.shown and not HagglethornCreateButton.enabled and not HagglethornSellRefresh.enabled)
+Quiet()
+assert(driver.shown)
+Run()
+assert(HagglethornCreateButton.enabled)
+
+-- swapping the item meanwhile must not price it from the old item's search
+house = { { "Wool Cloth", 1, 900, "A" } }
+for _ = 1, 60 do house[#house + 1] = { "Linen Cloth", 1, 100, "A" } end -- two pages: still running at the swap
+HagglethornSellRefresh:Click()
+driver.scripts.OnUpdate(driver, 0.1)
+QueryAuctionItems("junk", nil, nil, nil, nil, nil, 0)
+sellItem = "Wool Cloth"
+Fire("NEW_AUCTION_UPDATE")
+Run()
+assert(not HagglethornCreateButton.enabled)
+Quiet()
+Run()
+HagglethornSellQuantity:SetNumber(1)
+HagglethornStackSize:SetNumber(1)
+Click("HagglethornCreateButton")
+assert(posted[1] == 891)
+AuctionFrameTab4:Click()
+
+-- an empty search stops the running one and leaves Refresh on the last real search
+HagglethornSearchButton:Click()
+driver.scripts.OnUpdate(driver, 0.1)
+HagglethornSearch:SetText("")
+reset:Click()
+HagglethornSearchButton:Click()
+assert(not driver.shown and not HagglethornBuyButton.enabled and not Rows()[1].entry.key) -- only Sell's row is left
+
 -- the ElvUI skin runs against a second copy of the addon without raising anything
 function geterrorhandler() return error end
 ElvUI = { { Media = { Textures = {} }, media = { bordercolor = { 0, 0, 0 } }, TexCoords = { 0, 1, 0, 1 },

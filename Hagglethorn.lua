@@ -7,6 +7,9 @@ local DURATIONS = { AUCTION_DURATION_ONE or "12 Hours", AUCTION_DURATION_TWO or 
 local Money = GetCoinTextureString
 local function Log(msg) DEFAULT_CHAT_FRAME:AddMessage("|cffd9a441Hagglethorn|r " .. msg) end
 
+-- different items can share a name, such as normal and heroic drops
+local function ItemId(link) return link and link:match("item:(%d+)") end
+
 ---------------------------------------------------------------- pricing
 
 -- Buy keeps each buyable stack as one number, so a scan allocates nothing per auction
@@ -79,6 +82,10 @@ local job -- the running search or purchase
 local function Buying() return job and job.buying end
 local driver = CreateFrame("Frame")
 driver:Hide()
+local BUSY = "Another addon is searching the auction house. You can search once it is done."
+local rival = CreateFrame("Frame") -- shown while another addon is searching
+rival:Hide()
+local function Busy() return rival:IsShown() end
 local buy, sell -- the two panels
 
 local function Status(panel, msg) panel.status:SetText(msg or "") end
@@ -91,6 +98,10 @@ end
 
 local function Stop(msg, complete)
 	local j = job
+	if j and j.state == "bid" then -- the gold may be spent already: finish once the answer is in
+		j.stop = msg or ""
+		return
+	end
 	job = nil
 	driver:Hide()
 	if not j then return end
@@ -98,6 +109,14 @@ local function Stop(msg, complete)
 	if msg then Status(j.panel, msg) end
 	if j.done then j.done(complete) end
 	Refresh()
+	-- Sell ignored its slot while the last bid was out
+	if j.buying and sell:IsVisible() then sell:Item() end
+end
+
+-- the list covers the panel's status, so a failure also goes to the chat
+local function Fail(msg)
+	Log(msg)
+	Stop(msg)
 end
 
 local function Ask(j, page)
@@ -122,23 +141,53 @@ local function Arrived()
 	return true
 end
 
+local function Deliver(j)
+	local shown, total = GetNumAuctionItems("list")
+	j.onPage(j, shown, math.ceil(total / PAGE))
+end
+
 driver:SetScript("OnUpdate", function(_, elapsed)
 	local j = job
 	j.time = j.time + elapsed
 	if j.state == "send" then
 		if CanSendAuctionQuery() then
-			j.state, j.time, j.answered = "wait", 0, false
+			j.state, j.time, j.answered = "asking", 0, false
 			local q = j.filter
 			QueryAuctionItems(j.query, q.min, q.max, q.slot, q.class, q.subclass, j.page, q.usable, q.quality)
+			j.state = "wait"
 		end
 	elseif j.state == "wait" and j.answered and CanSendAuctionQuery() then
-		if j.time >= 3 or Arrived() then
-			local shown, total = GetNumAuctionItems("list")
-			j.onPage(j, shown, math.ceil(total / PAGE))
-		end
+		if j.time >= 3 or Arrived() then Deliver(j) end
 	elseif j.state ~= "confirm" and j.time > 15 then
-		Stop("The auction house did not answer.")
+		if j.state == "bid" then j.result(nil) else Fail("The auction house did not answer.") end
 	end
+end)
+
+hooksecurefunc("QueryAuctionItems", function()
+	local j = job
+	if not buy or j and j.state == "asking" then return end -- our own
+	rival.quiet = 0
+	if not Busy() then
+		rival:Show()
+		Refresh()
+	end
+	if not j or j.state ~= "wait" then return end
+	-- its answer will replace the list: take our page while it is still there, or ask for it again
+	if j.answered and GetNumAuctionItems("list") > 0 and Arrived() then
+		Deliver(j)
+	else
+		Ask(j, j.page)
+	end
+end)
+
+-- done once it lets two seconds go by in which it could have sent the next query
+rival:SetScript("OnUpdate", function(self, elapsed)
+	if not CanSendAuctionQuery() then return end
+	self.quiet = self.quiet + elapsed
+	if self.quiet < 2 then return end
+	self:Hide()
+	Refresh()
+	if sell:IsVisible() then sell:Item() end -- its price check may have been waiting
 end)
 
 -- reads every page of a query, handing each row's index to `each`
@@ -185,12 +234,13 @@ StaticPopupDialogs.HAGGLETHORN_BUY = {
 local function Purchase(item, picks)
 	local total, units, spent, done = #picks, 0, 0, 0
 	local j = { panel = buy, query = item.name, buying = true }
+	local unsure -- a bid was never answered
 	local found -- the auction being asked about: its row on the page and which pick it fills
 	j.onPage = function(_, shown, pages)
 		local me = UnitName("player")
 		for row = 1, shown do
 			local name, _, count, _, _, _, _, _, buyout, _, _, owner = GetAuctionItemInfo("list", row)
-			if name == item.name and owner ~= me then
+			if name == item.name and owner ~= me and ItemId(GetAuctionItemLink("list", row)) == item.id then
 				local v = Pack(count, buyout or 0)
 				for i, p in ipairs(picks) do
 					if v == p then
@@ -214,27 +264,34 @@ local function Purchase(item, picks)
 		local want, price = Unpack(p)
 		-- the page may have changed while the question was open
 		local name, _, count, _, _, _, _, _, buyout = GetAuctionItemInfo("list", found.index)
-		if name ~= item.name or count ~= want or buyout ~= price then return Ask(j, j.page) end
+		if name ~= item.name or count ~= want or buyout ~= price
+			or ItemId(GetAuctionItemLink("list", found.index)) ~= item.id then
+			return Ask(j, j.page)
+		end
 		table.remove(picks, found.pick)
 		j.bid, j.state, j.time = p, "bid", 0
 		PlaceAuctionBid("list", found.index, price)
 	end
+	-- bought: true, false, or nil when no answer came
 	j.result = function(bought)
 		local p = j.bid
-		j.bid = nil
+		local count, price = Unpack(p)
+		j.bid, j.state = nil, "answered"
 		Remove(item, p)
-		if bought then
-			local count, price = Unpack(p)
-			units, spent = units + count, spent + price
+		if bought == nil then
+			unsure = true
+			Log(("No answer for %d x %s at %s. It may still have been bought, check your mail."):format(count, item.link or item.name, Money(price)))
+			return Stop(j.stop or "The auction house did not answer.")
 		end
+		if bought then units, spent = units + count, spent + price end
 		done = done + 1
 		buy:Update()
-		if done == total then Stop("") else Ask(j, j.page) end
+		if j.stop or done == total then Stop(j.stop or "") else Ask(j, j.page) end
 	end
 	j.done = function()
 		if units > 0 then
 			Log(("Bought %d x %s for %s."):format(units, item.link or item.name, Money(spent)))
-		else
+		elseif not unsure then
 			Log("Nothing bought.")
 		end
 	end
@@ -265,6 +322,20 @@ local function SetEnabled(b, on)
 	if on then b:Enable() else b:Disable() end
 end
 
+local function HideTooltip() GameTooltip:Hide() end
+
+-- says why a button that searches is greyed out
+local function ExplainBusy(b)
+	b:SetMotionScriptsWhileDisabled(true)
+	b:SetScript("OnEnter", function(self)
+		if not Busy() then return end
+		GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+		GameTooltip:SetText(BUSY, nil, nil, nil, nil, 1)
+		GameTooltip:Show()
+	end)
+	b:SetScript("OnLeave", HideTooltip)
+end
+
 local function EditBox(parent, name, width, height, numeric, letters)
 	local e = CreateFrame("EditBox", name, parent, "InputBoxTemplate")
 	e:SetSize(width, height)
@@ -280,8 +351,6 @@ local function MoneyFrame(parent, name)
 	MoneyFrame_SetType(f, "AUCTION")
 	return f
 end
-
-local function HideTooltip() GameTooltip:Hide() end
 
 local function ScrollFrame(parent, name, width, height, side, x, y)
 	local scroll = CreateFrame("ScrollFrame", name, parent, "FauxScrollFrameTemplate")
@@ -642,59 +711,71 @@ local function CreateBuy()
 	local quantityText = Label(p, "GameFontHighlightSmall", "Quantity", "RIGHT", quantity, "LEFT", -10, 0)
 	p.strip = Label(p, "GameFontHighlightSmall", "", "LEFT", quantity, "RIGHT", 12, 0)
 
-	-- a different item starts again at 1; the name survives a refresh
+	-- a different item starts again at 1; the key survives a refresh
 	local picked
 	local function Select(item)
 		selected = item
-		if item.name ~= picked or quantity:GetNumber() == 0 then
-			picked = item.name
+		if item.key ~= picked or quantity:GetNumber() == 0 then
+			picked = item.key
 			quantity:SetNumber(1)
 		end
 	end
 
 	local function Search(keep)
-		if Buying() then return end
+		if Buying() or Busy() then return end
 		local text = strtrim(search:GetText())
 		search:ClearFocus()
 		if not keep then
 			local class, subclass, slot = category()
-			filter = {
+			local wanted = {
 				min = tonumber(minLevel:GetText()), max = tonumber(maxLevel:GetText()),
 				class = class, subclass = subclass, slot = slot, quality = quality,
 				usable = usable:GetChecked() and 1 or nil,
 			}
 			-- an empty search would page through the whole auction house
 			if text == "" and not class then
+				Stop("")
 				p.data, selected = {}, nil
 				p:Update()
 				return Status(p, "Type a name or pick a category.")
 			end
-			term = text
+			term, filter = text, wanted
 		end
 		selected = nil
-		local items, byName, me = {}, {}, UnitName("player")
+		local items, byKey, me = {}, {}, UnitName("player")
 		p.data = items
 		Scan(p, term, function(i)
 			local name, texture, count, quality, usable, level, _, _, buyout, _, _, owner = GetAuctionItemInfo("list", i)
 			if not name then return end
-			local item = byName[name]
+			local link = GetAuctionItemLink("list", i)
+			local id = ItemId(link)
+			local key = name .. ":" .. (id or "") -- the id alone does not tell "of the Bear" from "of the Eagle"
+			local item = byKey[key]
 			if not item then
-				item = { name = name, link = GetAuctionItemLink("list", i), texture = texture, quality = quality,
+				item = { name = name, id = id, key = key, link = link, texture = texture, quality = quality,
 					level = level, usable = usable, available = 0, auctions = {} }
-				byName[name] = item
+				byKey[key] = item
 				items[#items + 1] = item
 			end
 			if buyout and buyout > 0 and owner ~= me then
 				item.auctions[#item.auctions + 1] = Pack(count, buyout)
 				item.available, item.dirty = item.available + count, true
 			end
-		end, function()
+		end, function(complete)
 			p.Sort()
+			if not complete then return end
 			if #items == 0 then Status(p, BROWSE_NO_RESULTS) end
-			-- an exact match needs no click
+			-- an exact match needs no click, unless several items share the name
+			local match, matches = nil, 0
 			for _, item in ipairs(items) do
-				if item.name == keep or item.name:lower() == term:lower() then Select(item) end
+				if item.key == keep then
+					match, matches = item, 1
+					break
+				elseif item.name:lower() == term:lower() then
+					match, matches = item, matches + 1
+				end
 			end
+			if matches == 1 then Select(match) end
 		end, filter)
 	end
 	p.searchButton = Button(p, "HagglethornSearchButton", SEARCH, 80, function() Search() end)
@@ -745,7 +826,7 @@ local function CreateBuy()
 			end
 		end
 		if not Buying() then p.strip:SetText(total) end
-		SetEnabled(p.buyButton, can and not job)
+		SetEnabled(p.buyButton, can and not job and not Busy())
 	end
 	quantity:SetScript("OnTextChanged", UpdateForm)
 
@@ -782,20 +863,21 @@ local function CreateBuy()
 	end)
 
 	function p:Reload()
-		Search(selected and selected.name or "")
+		Search(selected and selected.key or "")
 	end
 
 	function p:Update()
 		update()
 		UpdateForm()
 		if #p.data > 0 and not job then Status(p) end
-		SetEnabled(p.refresh, term and not job)
-		SetEnabled(p.searchButton, not Buying())
+		SetEnabled(p.refresh, term and not job and not Busy())
+		SetEnabled(p.searchButton, not Buying() and not Busy())
 	end
 
 	p.ui = { nameText = nameText, search = search, levelText = levelText, minLevel = minLevel, hyphen = hyphen,
 		maxLevel = maxLevel, drop = drop, usable = usable, dress = dress, reset = reset, quantity = quantity,
 		quantityText = quantityText }
+	for _, b in ipairs({ p.searchButton, p.buyButton, p.refresh }) do ExplainBusy(b) end
 	p.buttons = { p.searchButton, reset, p.buyButton, p.refresh, p.close }
 	return p
 end
@@ -842,6 +924,13 @@ local function CreateSell()
 		end
 	end)
 	slot:SetScript("OnLeave", HideTooltip)
+	-- the only way to get the link of the item in the sell slot
+	local scanner = CreateFrame("GameTooltip", "HagglethornScanner", nil, "GameTooltipTemplate")
+	local function SlotLink()
+		scanner:SetOwner(UIParent, "ANCHOR_NONE")
+		scanner:SetAuctionSellItem()
+		return select(2, scanner:GetItem())
+	end
 	local function SetSlot(texture, name, quality)
 		slot.icon:SetTexture(texture)
 		slotName:SetText(name or "")
@@ -905,7 +994,7 @@ local function CreateSell()
 			return
 		end
 		if rest > 0 then
-			post = { name = item.name, batch = full, count = rest, price = Price(rest), duration = duration, time = 0 }
+			post = { name = item.name, id = item.id, batch = full, count = rest, price = Price(rest), duration = duration, time = 0 }
 			p.poster:Show()
 		end
 		local each = Price(n)
@@ -1004,19 +1093,24 @@ local function CreateSell()
 	function p:Update()
 		update()
 		UpdateForm()
-		SetEnabled(p.refresh, item and not job)
+		SetEnabled(p.refresh, item and not job and not Busy())
 	end
 
 	local function Market()
 		local found = {}
 		item.scanned = false
 		p.data = found
-		local name = item.name
+		if Busy() then
+			Stop() -- a check still running is for the previous item
+			return Status(p, "Waiting for another addon to finish searching.")
+		end
+		local name, id = item.name, item.id
 		Scan(p, name, function(i)
 			local listed, texture, count, quality, _, _, _, _, buyout, _, _, owner = GetAuctionItemInfo("list", i)
-			if listed == name then
+			local link = GetAuctionItemLink("list", i)
+			if listed == name and (not id or ItemId(link) == id) then
 				found[#found + 1] = { name = name, texture = texture, count = count, quality = quality,
-					buyout = buyout or 0, owner = owner, link = GetAuctionItemLink("list", i) }
+					buyout = buyout or 0, owner = owner, link = link }
 			end
 		end, function(complete)
 			p.Sort()
@@ -1033,8 +1127,10 @@ local function CreateSell()
 
 	-- called when the sell slot changes and when the tab is opened
 	function p:Item()
-		if post or Buying() then return end
+		if post or Buying() then return p:Update() end
 		local name, texture, count, quality = GetAuctionSellItemInfo()
+		local link = name and SlotLink()
+		local id = ItemId(link)
 		if not name then
 			item = nil
 			p.data = {}
@@ -1043,15 +1139,15 @@ local function CreateSell()
 			size:SetText("")
 			if job and job.panel == p then Stop() end
 			Status(p, "Drag an item into the slot.")
-		elseif not item or item.name ~= name then
-			local _, _, _, _, _, _, _, max = GetItemInfo(name)
-			item = { name = name, max = max or count, have = math.max(GetItemCount(name), count) }
+		elseif not item or item.name ~= name or item.id ~= id then
+			local _, _, _, _, _, _, _, max = GetItemInfo(link or name)
+			item = { name = name, id = id, max = max or count, have = math.max(GetItemCount(link or name), count) }
 			SetSlot(texture, name, quality)
 			quantity:SetNumber(count)
 			size:SetNumber(count)
 			Market()
 		else
-			item.have = math.max(GetItemCount(name), count)
+			item.have = math.max(GetItemCount(link or name), count)
 			if not item.scanned and not (job and job.panel == p) then Market() end
 		end
 		p:Update()
@@ -1068,11 +1164,11 @@ local function CreateSell()
 		if p:IsVisible() then p:Item() end
 	end
 
-	local function FindInBags(name)
+	local function FindInBags(name, id)
 		for bag = 0, 4 do
 			for i = 1, GetContainerNumSlots(bag) do
 				local link = GetContainerItemLink(bag, i)
-				if link and GetItemInfo(link) == name and not select(3, GetContainerItemInfo(bag, i)) then
+				if link and GetItemInfo(link) == name and (not id or ItemId(link) == id) and not select(3, GetContainerItemInfo(bag, i)) then
 					return bag, i
 				end
 			end
@@ -1088,7 +1184,7 @@ local function CreateSell()
 			p.poster:Hide() -- wait for the click
 			StaticPopup_Show("HAGGLETHORN_LIST", ("%d x %s"):format(post.count, post.name), Money(post.price))
 		else
-			local bag, i = FindInBags(post.name)
+			local bag, i = FindInBags(post.name, post.id)
 			if bag then
 				PickupContainerItem(bag, i)
 				ClickAuctionSellItemButton()
@@ -1127,6 +1223,7 @@ local function CreateSell()
 
 	p.ui = { tabText = tabText, itemText = itemText, quantity = quantity, quantityText = quantityText, size = size,
 		sizeText = sizeText, info = info, drop = drop, durationText = durationText, depositText = depositText }
+	ExplainBusy(p.refresh)
 	p.buttons = { maxItems, maxStack, p.create, p.refresh, p.close }
 	return p
 end
@@ -1375,21 +1472,23 @@ events:SetScript("OnEvent", function(_, event, msg, arg2)
 	elseif not buy then
 		return
 	elseif event == "AUCTION_HOUSE_CLOSED" then
+		rival:Hide()
 		Stop("")
 		sell:PostEvent(event)
 	elseif event == "AUCTION_ITEM_LIST_UPDATE" then
 		if job then job.answered = true end
 	elseif event == "NEW_AUCTION_UPDATE" then
 		if sell:IsVisible() then sell:Item() end
-	elseif job and job.state == "bid" then
+	else
+		sell:PostEvent(event, msg, arg2)
+		if not (job and job.state == "bid") then return end
 		if event == "CHAT_MSG_SYSTEM" and msg == ERR_AUCTION_BID_PLACED then
 			job.result(true)
 		elseif event == "UI_ERROR_MESSAGE" and msg == ERR_NOT_ENOUGH_MONEY then
-			Stop("Not enough money.")
+			job.state = "answered"
+			Fail("Not enough money.")
 		elseif event == "UI_ERROR_MESSAGE" and BID_ERRORS[msg] then
 			job.result(false)
 		end
-	else
-		sell:PostEvent(event, msg, arg2)
 	end
 end)

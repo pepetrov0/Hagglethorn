@@ -29,6 +29,8 @@ With it enabled you cannot place bids or see the auctions you have bid on. Buy p
 
 Stacks can't be split, so you may get a few more than you asked for. Your own auctions are skipped. Purchases arrive by mail. Leaving the tab stops the buying.
 
+While another addon is searching the auction house, searching, refreshing and buying are greyed out; hover over a button to see why. Sell checks its price as soon as the other addon is done.
+
 ## Sell
 
 1. Drag an item from your bags into the slot.
