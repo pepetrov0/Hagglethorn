@@ -12,6 +12,7 @@ local function Widget(name)
 	end
 	function w:Show() self.shown = true end
 	function w:Hide() self.shown = false end
+	function w:Click() if self.scripts.OnClick then self.scripts.OnClick(self) end end
 	function w:IsShown() return self.shown end
 	w.IsVisible = w.IsShown
 	function w:SetText(t)
@@ -20,6 +21,7 @@ local function Widget(name)
 	end
 	w.SetNumber = w.SetText
 	function w:GetText() return self.text end
+	function w:SetTexture(t) self.texture = t end
 	function w:GetNumber() return tonumber(self.text) or 0 end
 	function w:GetName() return self.name_ end
 	function w:SetID(i) self.id = i end
@@ -38,6 +40,7 @@ function CreateFrame(_, name, _, template)
 	frames[#frames + 1] = f
 	if name then named[name], _G[name] = f, f end
 	if template == "UICheckButtonTemplate" then _G[name .. "Text"] = Widget() end
+	if template == "FauxScrollFrameTemplate" then _G[name .. "ScrollBar"] = Widget() end
 	if template == "AuctionSortButtonTemplate" then _G[name .. "Arrow"] = Widget() end
 	return f
 end
@@ -67,6 +70,7 @@ end
 ITEM_QUALITY_COLORS = { [1] = { r = 1, g = 1, b = 1 } }
 NORMAL_FONT_COLOR, HIGHLIGHT_FONT_COLOR, ALL = ITEM_QUALITY_COLORS[1], ITEM_QUALITY_COLORS[1], "All"
 GetCVarBool = noop
+RESET = "Reset"
 UnitLevel = function() return 80 end
 GetAuctionInvTypes = function() return "HEAD", true end
 HEAD = "Head"
@@ -137,12 +141,23 @@ events = frames[#frames]
 -- pricing
 local list = { { count = 20, buyout = 2000, owner = "A" }, { count = 1, buyout = 50, owner = "B" },
 	{ count = 5, buyout = 100, owner = "Me" }, { count = 5, buyout = 0, owner = "C" } }
-local picks, got, cost = ns.Plan(list, 2, "Me")
-assert(#picks == 2 and got == 21 and cost == 2050) -- own and bid-only skipped, stacks whole
-assert(ns.SellPrice(list, 10, "Me") == 200) -- my own is cheapest: match it
-assert(ns.SellPrice(list, 10, "X") == 198) -- 1% under
-assert(ns.SellPrice({ { count = 20, buyout = 100, owner = "A" } }, 20, "Me") == 99) -- cheap items keep 1%
-assert(ns.SellPrice({}, 1, "Me") == nil)
+local function Item(...)
+	local stacks = {}
+	for i, a in ipairs({ ... }) do stacks[i] = ns.Pack(a[1], a[2]) end
+	return { auctions = stacks, dirty = true }
+end
+local n, got, cost = ns.Plan(Item({ 20, 2000 }, { 1, 50 }), 2)
+assert(n == 2 and got == 21 and cost == 2050) -- cheapest per unit first, stacks whole
+n, got, cost = ns.Plan(Item({ 1000, 2000000000 }), 1)
+assert(got == 1000 and cost == 2000000000) -- the largest stack and price survive packing
+local function Price(auctions, size, me)
+	local best, factor = ns.Undercut(auctions, me)
+	return ns.SellPrice(best, factor, size)
+end
+assert(Price(list, 10, "Me") == 200) -- my own is cheapest: match it
+assert(Price(list, 10, "X") == 198) -- 1% under
+assert(Price({ { count = 20, buyout = 100, owner = "A" } }, 20, "Me") == 99) -- cheap items keep 1%
+assert(Price({}, 1, "Me") == nil)
 
 -- run queued queries; answer each bid
 local function Run()
@@ -161,6 +176,21 @@ end
 
 events.scripts.OnEvent(events, "AUCTION_HOUSE_SHOW")
 assert(AuctionFrame.numTabs == 5)
+assert(not AuctionFrameTab1.shown and not AuctionFrameTab2.shown)
+assert(AuctionFrameTopLeft.texture == "Interface\\AuctionFrame\\UI-AuctionFrame-Browse-TopLeft") -- opens on Buy
+
+-- Reset is greyed out until there is something to clear
+local reset
+for _, f in ipairs(frames) do if f.text == RESET then reset = f end end
+assert(reset.enabled == false)
+HagglethornSearch:SetText("x")
+assert(reset.enabled)
+reset.scripts.OnClick()
+assert(reset.enabled == false)
+HagglethornFilter1.scripts.OnClick(HagglethornFilter1)
+assert(reset.enabled)
+reset.scripts.OnClick()
+assert(reset.enabled == false)
 
 -- buy: 60 pages' worth of other stacks in front of the cheap ones
 for i = 1, 60 do house[#house + 1] = { "Copper Ore", 1, 500, "A" } end
@@ -179,6 +209,11 @@ Click("HagglethornBuyButton")
 Run()
 assert(#bids == 2 and bids[1][3] + bids[2][3] == 1400)
 assert(log[#log]:find("Bought 15 x item:Copper Ore for 1400.", 1, true))
+for _, f in ipairs(frames) do -- the row drops the stacks just bought, and never counts my own
+	if rawget(f, "entry") and f.shown and f.entry.name == "Copper Ore" then
+		assert(f.entry.available == 60 and #f.entry.auctions == 60)
+	end
+end
 
 -- cancelling the question buys nothing
 house[#house + 1] = { "Copper Ore", 2, 100, "D" }
@@ -222,6 +257,20 @@ HagglethornBuyHeader5.scripts.OnClick()
 assert(First() == "Ore B")
 HagglethornBuyHeader5.scripts.OnClick()
 assert(First() == "Ore A")
+
+-- another item starts at 1 again, the same one keeps its quantity
+local rows = {}
+for _, f in ipairs(frames) do
+	if rawget(f, "entry") and f.shown then rows[f.entry.name] = f end
+end
+local function Pick(name) rows[name].scripts.OnClick(rows[name]) end
+function IsModifiedClick() return false end
+Pick("Ore A")
+HagglethornQuantity:SetNumber(3)
+Pick("Ore A")
+assert(HagglethornQuantity:GetNumber() == 3)
+Pick("Ore B")
+assert(HagglethornQuantity:GetNumber() == 1)
 
 -- a category can be searched without a name
 HagglethornFilter2.scripts.OnClick(HagglethornFilter2) -- Trade Goods
@@ -286,4 +335,20 @@ assert(not driver.shown and not HagglethornCreateButton.enabled)
 AuctionFrameTab5.scripts.OnClick(AuctionFrameTab5)
 Run()
 assert(HagglethornCreateButton.enabled)
+-- the ElvUI skin runs against a second copy of the addon without raising anything
+function geterrorhandler() return error end
+ElvUI = { { Media = { Textures = {} }, media = { bordercolor = { 0, 0, 0 } }, TexCoords = { 0, 1, 0, 1 },
+	GetModule = function() return setmetatable({}, { __index = function() return noop end }) end } }
+AuctionFrame.backdrop = Widget()
+local make = CreateFrame
+function CreateFrame(...)
+	local f = make(...)
+	f.backdrop = Widget()
+	function f:GetHighlightTexture() return Widget() end
+	function f:GetFrameLevel() return 2 end
+	return f
+end
+assert(loadfile("Hagglethorn.lua"))("Hagglethorn", {})
+events = frames[#frames]
+events.scripts.OnEvent(events, "AUCTION_HOUSE_SHOW")
 print("ok")
