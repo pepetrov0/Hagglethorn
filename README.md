@@ -25,7 +25,7 @@ With it enabled you cannot place bids or see the auctions you have bid on. Buy p
 
 1. Type an item name (or shift-click an item), or pick a category, and click **Search**. Level, rarity and usable filters narrow the search.
 2. Pick the item and enter a quantity in the bottom bar. You see the total before you buy. Click a column header to sort, and again to reverse.
-3. Click **Buy**, then **Accept** for each auction. The game requires a click for every purchase. The cheapest stacks per unit are offered first.
+3. Click **Buy**, then **Accept** for each auction. The game requires a click for every purchase. The cheapest stacks per unit are offered first. If one is already gone, the next cheapest is offered instead, so check the price before you accept.
 
 Stacks can't be split, so you may get a few more than you asked for. Your own auctions are skipped. Purchases arrive by mail. Leaving the tab stops the buying.
 

@@ -230,12 +230,23 @@ StaticPopupDialogs.HAGGLETHORN_BUY = {
 	hideOnEscape = 1,
 }
 
--- buys exactly the picked stacks at the picked prices, one at a time
-local function Purchase(item, picks)
-	local total, units, spent, done = #picks, 0, 0, 0
+-- buys the cheapest stacks that cover `want` units, one at a time
+local function Purchase(item, want)
+	local picks, units, spent, done = {}, 0, 0, 0
 	local j = { panel = buy, query = item.name, buying = true }
 	local unsure -- a bid was never answered
 	local found -- the auction being asked about: its row on the page and which pick it fills
+	local function Pick()
+		picks = {}
+		for i = 1, ns.Plan(item, want - units) do picks[i] = item.auctions[i] end
+	end
+	-- a pick was gone: cover what is still missing with the next cheapest, which may be on an earlier page
+	local function Repick()
+		Pick()
+		if #picks == 0 then return Stop("") end
+		Log("An auction was already gone. Trying the next cheapest, check the price.")
+		Ask(j, 0)
+	end
 	j.onPage = function(_, shown, pages)
 		local me = UnitName("player")
 		for row = 1, shown do
@@ -245,10 +256,11 @@ local function Purchase(item, picks)
 				for i, p in ipairs(picks) do
 					if v == p then
 						found, j.state = { index = row, pick = i }, "confirm"
-						buy.strip:SetText(("Buying %d of %d"):format(done + 1, total))
+						local progress = ("%d of %d"):format(done + 1, done + #picks)
+						buy.strip:SetText("Buying " .. progress)
 						StaticPopup_Show("HAGGLETHORN_BUY",
 							("Buy %d x %s for %s?"):format(count, item.link or item.name, Money(buyout)),
-							("Auction %d of %d"):format(done + 1, total), j)
+							"Auction " .. progress, j)
 						return
 					end
 				end
@@ -256,7 +268,7 @@ local function Purchase(item, picks)
 		end
 		if j.page + 1 < pages then return Ask(j, j.page + 1) end
 		for _, p in ipairs(picks) do Remove(item, p) end
-		Stop("")
+		Repick()
 	end
 	j.accept = function()
 		if job ~= j or j.state ~= "confirm" then return end
@@ -283,10 +295,11 @@ local function Purchase(item, picks)
 			Log(("No answer for %d x %s at %s. It may still have been bought, check your mail."):format(count, item.link or item.name, Money(price)))
 			return Stop(j.stop or "The auction house did not answer.")
 		end
-		if bought then units, spent = units + count, spent + price end
-		done = done + 1
+		if bought then units, spent, done = units + count, spent + price, done + 1 end
 		buy:Update()
-		if j.stop or done == total then Stop(j.stop or "") else Ask(j, j.page) end
+		if j.stop then return Stop(j.stop) end
+		if not bought then return Repick() end
+		if #picks == 0 then Stop("") else Ask(j, j.page) end
 	end
 	j.done = function()
 		if units > 0 then
@@ -295,6 +308,7 @@ local function Purchase(item, picks)
 			Log("Nothing bought.")
 		end
 	end
+	Pick()
 	Start(j)
 	buy.strip:SetText("Buying...")
 end
@@ -802,11 +816,8 @@ local function CreateBuy()
 
 	p.buyButton = Button(p, "HagglethornBuyButton", "Buy", 80, function()
 		quantity:ClearFocus()
-		local n = ns.Plan(selected, quantity:GetNumber())
-		if n == 0 then return end
-		local picks = {}
-		for i = 1, n do picks[i] = selected.auctions[i] end
-		Purchase(selected, picks)
+		local want = quantity:GetNumber()
+		if ns.Plan(selected, want) > 0 then Purchase(selected, want) end
 	end)
 	p.buyButton:SetPoint("RIGHT", p.close, "LEFT")
 	p.refresh = Button(p, nil, REFRESH or "Refresh", 80, function() p:Reload() end)

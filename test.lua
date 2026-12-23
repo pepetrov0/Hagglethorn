@@ -130,7 +130,7 @@ GetAuctionItemLink = function(_, i)
 	local a = Matches()[page * 50 + i]
 	return "item:" .. (a[5] or 1) .. ":" .. a[1]
 end
-local bids, lose, mute = {}, false, false
+local bids, lose, mute = {}, 0, false -- lose: how many of the next bids fail
 PlaceAuctionBid = function(_, i, price)
 	assert(clicked, "blocked: no click")
 	local a = Matches()[page * 50 + i]
@@ -173,7 +173,9 @@ local function Run()
 		driver.scripts.OnUpdate(driver, 0.1)
 		if popup and popup.which == "HAGGLETHORN_BUY" then Accept() end
 		if #bids > before and not mute then
-			if lose then Fire("UI_ERROR_MESSAGE", ERR_ITEM_NOT_FOUND)
+			if lose > 0 then
+				lose = lose - 1
+				Fire("UI_ERROR_MESSAGE", ERR_ITEM_NOT_FOUND)
 			else Fire("CHAT_MSG_SYSTEM", ERR_AUCTION_BID_PLACED) end
 		end
 	end
@@ -245,12 +247,29 @@ StaticPopupDialogs.HAGGLETHORN_BUY.OnCancel()
 popup = nil
 assert(not driver.shown and #bids == 0 and HagglethornBuyButton.enabled)
 
--- an auction someone else got first is reported, not replaced by a dearer one
-bids, lose = {}, true
-HagglethornQuantity:SetNumber(1)
+-- a bid someone else beat us to does not count: the next cheapest takes its place
+bids, lose = {}, 1
+HagglethornQuantity:SetNumber(3)
 Click("HagglethornBuyButton")
 Run()
-assert(#bids == 1 and log[#log]:find("Nothing bought.", 1, true))
+assert(#bids == 3 and log[#log]:find("Bought 3 x item:1:Copper Ore for 600.", 1, true))
+
+-- nor does one that is gone before we get to it
+house[#house + 1] = { "Copper Ore", 2, 100, "D" }
+HagglethornSearchButton:Click()
+Run()
+table.remove(house)
+bids = {}
+HagglethornQuantity:SetNumber(2)
+Click("HagglethornBuyButton")
+Run()
+assert(#bids == 2 and log[#log]:find("Bought 2 x item:1:Copper Ore for 1000.", 1, true))
+
+-- and it ends once nothing is left
+house, bids = {}, {}
+Click("HagglethornBuyButton")
+Run()
+assert(#bids == 0 and log[#log]:find("Nothing bought.", 1, true))
 
 -- headers sort, and reverse on a second click
 house = { { "Ore B", 1, 100, "A" }, { "Ore A", 3, 900, "A" } }
@@ -354,7 +373,7 @@ Run()
 assert(#Rows() == 2 and not HagglethornBuyButton.enabled)
 for _, f in ipairs(Rows()) do if f.entry.id == "8" then f:Click() break end end
 HagglethornQuantity:SetNumber(1)
-bids, lose = {}, false
+bids = {}
 Click("HagglethornBuyButton")
 Run()
 assert(#bids == 1 and bids[1][5] == 8)
