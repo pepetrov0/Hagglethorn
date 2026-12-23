@@ -45,29 +45,39 @@ local function UnitPrice(item)
 	return buyout / count
 end
 
--- which stacks to buy for `want` units: cheapest per unit first, skipping those larger than what is still
--- missing. When only larger ones are left, the one with the lowest price
+-- which stacks to buy for at least `want` units: the lowest cost, where each unit beyond that is credited at half
+-- the cheapest unit price, so extras are only taken when they are a bargain. Everything when there is not enough
+-- shortcut: tries one larger stack on top of the cheapest that fit, not every combination; a knapsack would be exact
 function ns.Plan(item, want)
 	local picks, got, cost = {}, 0, 0
-	local larger, price -- the lowest priced stack skipped
-	local function Take(v)
-		local count, buyout = Unpack(v)
-		picks[#picks + 1], got, cost = v, got + count, cost + buyout
-	end
+	if want < 1 or #item.auctions == 0 then return picks, got, cost end
+	local credit = UnitPrice(item) / 2
+	local units, costs = { [0] = 0 }, { [0] = 0 } -- after each pick
+	local seen = {} -- a later stack of the same size only costs more
+	local last, keep, best -- the best larger stack, how many picks go before it, and their score
 	for _, v in ipairs(Stacks(item)) do
 		if got >= want then break end
 		local count, buyout = Unpack(v)
 		if count <= want - got then
-			Take(v)
-		elseif not larger or buyout < price then
-			larger, price = v, buyout
+			picks[#picks + 1], got, cost = v, got + count, cost + buyout
+			units[#picks], costs[#picks] = got, cost
+		elseif not seen[count] then
+			seen[count] = true
+			local k = 0 -- the fewest picks it can complete
+			while units[k] + count < want do k = k + 1 end
+			local score = costs[k] + buyout - credit * (units[k] + count)
+			if not best or score < best then last, keep, best = v, k, score end
 		end
 	end
-	if got < want and larger then Take(larger) end
+	if last and (got < want or best < cost - credit * got) then
+		for i = #picks, keep + 1, -1 do picks[i] = nil end
+		local count, buyout = Unpack(last)
+		picks[keep + 1], got, cost = last, units[keep] + count, costs[keep] + buyout
+	end
 	return picks, got, cost
 end
 
--- cheapest unit price, and what to multiply it by: 1% under, or equal to it if that one is yours
+-- cheapest unit price, and how much to go under it per unit: 1% but at most 10 copper, or nothing if that one is yours
 function ns.Undercut(auctions, me)
 	local best, mine
 	for _, a in ipairs(auctions) do
@@ -80,11 +90,11 @@ function ns.Undercut(auctions, me)
 			end
 		end
 	end
-	return best, mine and 1 or 0.99
+	return best, best and (mine and 0 or math.min(best * 0.01, 10))
 end
 
-function ns.SellPrice(best, factor, size)
-	return best and math.max(1, math.floor(best * size * factor))
+function ns.SellPrice(best, cut, size)
+	return best and math.max(1, math.floor(best * size - cut * size))
 end
 
 ---------------------------------------------------------------- auction queries
@@ -1010,7 +1020,7 @@ local function CreateSell()
 		return math.floor(q / n), n, q % n
 	end
 	local function Price(count)
-		return item.scanned and ns.SellPrice(item.best, item.factor, count)
+		return item.scanned and ns.SellPrice(item.best, item.cut, count)
 	end
 
 	p.create = Button(p, "HagglethornCreateButton", CREATE_AUCTION, 191, function()
@@ -1144,7 +1154,7 @@ local function CreateSell()
 			-- never suggest a price from half a search
 			if complete then
 				item.scanned = true
-				item.best, item.factor = ns.Undercut(found, UnitName("player"))
+				item.best, item.cut = ns.Undercut(found, UnitName("player"))
 				if not item.best then Status(p, "Nobody is selling this. Use the Auctions tab.") end
 			end
 		end)

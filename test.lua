@@ -155,7 +155,7 @@ local function Item(...)
 	return { auctions = stacks, dirty = true }
 end
 local picks, got, cost = ns.Plan(Item({ 20, 2000 }, { 1, 50 }), 2)
-assert(#picks == 2 and got == 21 and cost == 2050) -- cheapest per unit first, stacks whole
+assert(#picks == 1 and got == 20 and cost == 2000) -- the large stack covers it alone
 picks, got, cost = ns.Plan(Item({ 1000, 2000000000 }), 1)
 assert(got == 1000 and cost == 2000000000) -- the largest stack and price survive packing
 -- cheapest per unit first, however small the difference
@@ -169,20 +169,31 @@ picks, got = ns.Plan(Item({ 1, 100 }, { 1, 100 }, { 20, 2000 }), 1)
 assert(#picks == 1 and got == 1)
 picks, got = ns.Plan(Item({ 1, 100 }, { 1, 100 }, { 20, 2000 }, { 20, 2000 }), 22)
 assert(#picks == 3 and got == 22)
--- a larger stack is not taken for being cheaper per unit, only when nothing smaller is left: then the lowest price
-picks, got, cost = ns.Plan(Item({ 1, 100 }, { 20, 1980 }), 1)
+-- extras are only taken when they are a bargain
+picks, got, cost = ns.Plan(Item({ 1, 100 }, { 200, 19800 }), 1)
 assert(#picks == 1 and got == 1 and cost == 100)
-picks, got, cost = ns.Plan(Item({ 5, 100000 }, { 20, 380000 }), 1)
-assert(#picks == 1 and got == 5 and cost == 100000)
+picks, got, cost = ns.Plan(Item({ 5, 100 }, { 20, 800 }, { 1, 90 }), 6)
+assert(#picks == 2 and got == 6 and cost == 190)
+picks, got, cost = ns.Plan(Item({ 10, 900 }, { 20, 1000 }), 10)
+assert(#picks == 1 and got == 20 and cost == 1000)
+-- a larger stack can complete the cheaper ones
+picks, got, cost = ns.Plan(Item({ 20, 200 }, { 20, 220 }, { 5, 250 }), 25)
+assert(#picks == 2 and got == 40 and cost == 420)
+assert(#ns.Plan(Item({ 1, 100 }), 0) == 0 and #ns.Plan(Item(), 5) == 0)
+-- at the same unit price, the smallest that covers it
+picks, got = ns.Plan(Item({ 20, 2000 }, { 5, 500 }), 1)
+assert(#picks == 1 and got == 5)
 picks, got = ns.Plan(Item({ 1, 100 }, { 20, 2000 }), 50)
 assert(#picks == 2 and got == 21) -- not enough for sale: all of it
 local function Price(auctions, size, me)
-	local best, factor = ns.Undercut(auctions, me)
-	return ns.SellPrice(best, factor, size)
+	local best, cut = ns.Undercut(auctions, me)
+	return ns.SellPrice(best, cut, size)
 end
 assert(Price(list, 10, "Me") == 200) -- my own is cheapest: match it
 assert(Price(list, 10, "X") == 198) -- 1% under
 assert(Price({ { count = 20, buyout = 100, owner = "A" } }, 20, "Me") == 99) -- cheap items keep 1%
+assert(Price({ { count = 1, buyout = 1000, owner = "A" } }, 1, "Me") == 990) -- where 1% reaches 10 copper
+assert(Price({ { count = 2, buyout = 100000, owner = "A" } }, 20, "Me") == 999800) -- never more than 10 copper per unit
 assert(Price({}, 1, "Me") == nil)
 
 -- run queued queries; answer each bid
