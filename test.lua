@@ -170,13 +170,14 @@ local list = { { count = 20, buyout = 2000, owner = "A" }, { count = 1, buyout =
 local function Item(...)
 	local stacks = {}
 	for i, a in ipairs({ ... }) do stacks[i] = ns.Pack(a[1], a[2]) end
-	return { auctions = stacks, dirty = true }
+	stacks.dirty = true
+	return stacks
 end
 local picks, got, cost = ns.Plan(Item({ 20, 2000 }, { 1, 50 }), 2)
 assert(#picks == 1 and got == 20 and cost == 2000) -- the large stack covers it alone
 picks, got, cost = ns.Plan(Item({ 1000, 2000000000 }), 1)
 assert(got == 1000 and cost == 2000000000) -- the largest stack and price survive packing
-picks, got, cost = ns.Plan({ auctions = { ns.Pack(1000, 2147483647, 2047) } }, 1)
+picks, got, cost = ns.Plan({ ns.Pack(1000, 2147483647, 2047) }, 1)
 assert(got == 1000 and cost == 2147483647) -- with the page as well
 -- cheapest per unit first, however small the difference
 picks, got, cost = ns.Plan(Item({ 20, 200000 }, { 1, 9900 }, { 1, 9800 }), 22)
@@ -278,7 +279,7 @@ local function Rows()
 end
 for _, f in ipairs(Rows()) do -- the row drops the stacks just bought, and never counts my own
 	if f.entry.name == "Copper Ore" then
-		assert(f.entry.available == 60 and #f.entry.auctions == 60)
+		assert(f.entry.available == 60 and #f.entry == 60)
 	end
 end
 
@@ -435,7 +436,7 @@ HagglethornSearch:SetText("twin blade")
 HagglethornSearchButton:Click()
 Run()
 assert(#Rows() == 2 and not HagglethornBuyButton.enabled)
-for _, f in ipairs(Rows()) do if f.entry.id == "8" then f:Click() break end end
+for _, f in ipairs(Rows()) do if f.entry.link:find("item:8:", 1, true) then f:Click() break end end
 HagglethornQuantity:SetNumber(1)
 bids = {}
 Click("HagglethornBuyButton")
@@ -614,7 +615,7 @@ for _ = 1, 20 do
 end
 Run()
 local found = {}
-for _, f in ipairs(Rows()) do found[f.entry.name] = f.entry.available end
+for _, f in ipairs(Rows()) do found[f.entry.name or ""] = f.entry.available end
 assert(found["Copper Ore"] == 60 and not found.Junk)
 
 -- while it goes on, everything that searches is off and says why
@@ -775,6 +776,28 @@ HagglethornSearch:SetText("")
 reset:Click()
 HagglethornSearchButton:Click()
 assert(not driver.shown and not HagglethornBuyButton.enabled and #Rows() == 0)
+
+-- a table's size doubles past 4 and past 8 fields: a big scan keeps thousands of these
+local function Fields(t)
+	local n = t.dirty and 0 or 1 -- room for `dirty`
+	for k in pairs(t) do if type(k) == "string" then n = n + 1 end end
+	return n
+end
+house = { { "Linen Cloth", 1, 100, "A" } }
+HagglethornSearch:SetText("linen cloth")
+HagglethornSearchButton:Click()
+Run()
+assert(Fields(Rows()[1].entry) <= 8)
+AuctionFrameTab5:Click()
+Sell("Linen Cloth", house, 0)
+local auctions = 0
+for _, f in ipairs(Rows()) do
+	if f.entry.owner then
+		auctions = auctions + 1
+		assert(Fields(f.entry) - 1 <= 4)
+	end
+end
+assert(auctions == 1)
 
 -- the duration is saved, and the copy loaded below starts with it
 UIDropDownMenu_AddButton = function(entry) if entry.text == "12 Hours" then entry.func() end end

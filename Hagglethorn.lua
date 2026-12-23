@@ -31,20 +31,15 @@ local function Cheaper(x, y)
 	return xn > yn -- fewer clicks
 end
 
--- an item's stacks, cheapest per unit first; sorted only when something was added
-local function Stacks(item)
+-- an item holds its packed stacks as its array part
+-- of the cheapest stack, nil when nothing is for sale; sorts the stacks, cheapest per unit first, if any were added
+local function UnitPrice(item)
 	if item.dirty then
-		table.sort(item.auctions, Cheaper)
+		table.sort(item, Cheaper)
 		item.dirty = nil
 	end
-	return item.auctions
-end
-
--- of the cheapest stack; nil when nothing is for sale
-local function UnitPrice(item)
-	local cheapest = Stacks(item)[1]
-	if not cheapest then return end
-	local count, buyout = Unpack(cheapest)
+	if not item[1] then return end
+	local count, buyout = Unpack(item[1])
 	return buyout / count
 end
 
@@ -53,29 +48,29 @@ end
 -- shortcut: tries one larger stack on top of the cheapest that fit, not every combination; a knapsack would be exact
 function ns.Plan(item, want)
 	local picks, got, cost = {}, 0, 0
-	if want < 1 or #item.auctions == 0 then return picks, got, cost end
-	local credit = UnitPrice(item) / 2
-	local units, costs = { [0] = 0 }, { [0] = 0 } -- after each pick
-	local seen = {} -- a later stack of the same size only costs more
-	local last, keep, best -- the best larger stack, how many picks go before it, and their score
-	for _, v in ipairs(Stacks(item)) do
+	if want < 1 or #item == 0 then return picks, got, cost end
+	local credit = UnitPrice(item) / 2 -- sorts them too
+	local best, last, keep, units, spent -- the best larger stack: its score, itself, the picks before it, and the totals
+	for _, v in ipairs(item) do
 		if got >= want then break end
 		local count, buyout = Unpack(v)
 		if count <= want - got then
 			picks[#picks + 1], got, cost = v, got + count, cost + buyout
-			units[#picks], costs[#picks] = got, cost
-		elseif not seen[count] then
-			seen[count] = true
-			local k = 0 -- the fewest picks it can complete
-			while units[k] + count < want do k = k + 1 end
-			local score = costs[k] + buyout - credit * (units[k] + count)
-			if not best or score < best then last, keep, best = v, k, score end
+		else
+			-- it completes the picks so far, without the last ones it makes needless
+			local k, u, c = #picks, got + count, cost + buyout
+			while k > 0 do
+				local n, b = Unpack(picks[k])
+				if u - n < want then break end
+				k, u, c = k - 1, u - n, c - b
+			end
+			local score = c - credit * u
+			if not best or score < best then best, last, keep, units, spent = score, v, k, u, c end
 		end
 	end
 	if last and (got < want or best < cost - credit * got) then
 		for i = #picks, keep + 1, -1 do picks[i] = nil end
-		local count, buyout = Unpack(last)
-		picks[keep + 1], got, cost = last, units[keep] + count, costs[keep] + buyout
+		picks[keep + 1], got, cost = last, units, spent
 	end
 	return picks, got, cost
 end
@@ -244,10 +239,10 @@ local function Scan(panel, query, each, done, filter)
 end
 
 local function Remove(item, v)
-	for i, stack in ipairs(item.auctions) do
+	for i, stack in ipairs(item) do
 		if stack == v then
 			item.available = item.available - Unpack(v)
-			return table.remove(item.auctions, i)
+			return table.remove(item, i)
 		end
 	end
 end
@@ -266,15 +261,21 @@ StaticPopupDialogs.HAGGLETHORN_BUY = {
 
 -- buys the stacks planned for `want` units, one at a time
 local function Purchase(item, want)
-	local picks, units, spent, done = {}, 0, 0, 0
+	local picks, units, spent, done = ns.Plan(item, want), 0, 0, 0
+	if #picks == 0 then return end
+	local id, me = ItemId(item.link), UnitName("player")
 	local j = { panel = buy, query = item.name, buying = true }
 	local unsure -- a bid was never answered
-	local found -- the auction being asked about: its row on the page and which pick it fills
+	local row, pick -- the auction being asked about: its row on the page and which pick it fills
 	local tried = {} -- pages without a pick since the last bid
-	local function Pick()
-		picks = ns.Plan(item, want - units)
-	end
 	local function PageOf(p) return (select(3, Unpack(p))) end
+	-- what a row of the page sells, packed without its page; nil when it is not this item or your own
+	local function Stack(i)
+		local name, _, count, _, _, _, _, _, buyout, _, _, owner = GetAuctionItemInfo("list", i)
+		if name == item.name and owner ~= me and ItemId(GetAuctionItemLink("list", i)) == id then
+			return Pack(count, buyout or 0)
+		end
+	end
 	-- to where the cheapest pick was last seen
 	local function Next()
 		tried = {}
@@ -282,29 +283,25 @@ local function Purchase(item, want)
 	end
 	-- a pick was gone: cover what is still missing with the next cheapest
 	local function Repick()
-		Pick()
+		picks = ns.Plan(item, want - units)
 		if #picks == 0 then return Stop("") end
 		Log("An auction was already gone. Trying the next cheapest, check the price.")
 		Next()
 	end
 	j.onPage = function(_, shown, pages)
-		local me = UnitName("player")
 		local wanted = {} -- the first pick of each stack size and price
 		for i = #picks, 1, -1 do
 			local count, buyout = Unpack(picks[i])
 			wanted[Pack(count, buyout)] = i
 		end
-		found = nil -- the cheapest pick on this page
-		for row = 1, shown do
-			local name, _, count, _, _, _, _, _, buyout, _, _, owner = GetAuctionItemInfo("list", row)
-			if name == item.name and owner ~= me and ItemId(GetAuctionItemLink("list", row)) == item.id then
-				local i = wanted[Pack(count, buyout or 0)]
-				if i and not (found and found.pick <= i) then found = { index = row, pick = i } end
-			end
+		pick = nil -- the cheapest on this page
+		for i = 1, shown do
+			local p = wanted[Stack(i)]
+			if p and (not pick or p < pick) then row, pick = i, p end
 		end
-		if found then
+		if pick then
 			j.state = "confirm"
-			local count, buyout = Unpack(picks[found.pick])
+			local count, buyout = Unpack(picks[pick])
 			local progress = ("%d of %d"):format(done + 1, done + #picks)
 			buy.strip:SetText("Buying " .. progress)
 			if not StaticPopup_Show("HAGGLETHORN_BUY",
@@ -336,17 +333,11 @@ local function Purchase(item, want)
 	end
 	j.accept = function()
 		if job ~= j or j.state ~= "confirm" then return end
-		local p = picks[found.pick]
-		local want, price = Unpack(p)
+		local count, price = Unpack(picks[pick])
 		-- the page may have changed while the question was open
-		local name, _, count, _, _, _, _, _, buyout = GetAuctionItemInfo("list", found.index)
-		if name ~= item.name or count ~= want or buyout ~= price
-			or ItemId(GetAuctionItemLink("list", found.index)) ~= item.id then
-			return Ask(j, j.page)
-		end
-		table.remove(picks, found.pick)
-		j.bid, j.state, j.time = p, "bid", 0
-		PlaceAuctionBid("list", found.index, price)
+		if Stack(row) ~= Pack(count, price) then return Ask(j, j.page) end
+		j.bid, j.state, j.time = table.remove(picks, pick), "bid", 0
+		PlaceAuctionBid("list", row, price)
 	end
 	-- bought: true, false, or nil when no answer came
 	j.result = function(bought)
@@ -372,7 +363,6 @@ local function Purchase(item, want)
 			Log("Nothing bought.")
 		end
 	end
-	Pick()
 	j.page = PageOf(picks[1])
 	Start(j)
 	buy.strip:SetText("Buying...")
@@ -399,6 +389,10 @@ end
 
 local function SetEnabled(b, on)
 	if on then b:Enable() else b:Disable() end
+end
+
+local function SetShown(w, on)
+	if on then w:Show() else w:Hide() end
 end
 
 local function HideTooltip() GameTooltip:Hide() end
@@ -490,20 +484,15 @@ local function List(panel, name, layout, fill, onClick)
 	local function Before(x, y)
 		local value = layout.keys[column]
 		local a, b = value(x), value(y)
-		if a == b then return x.name < y.name end
+		if a == b then return x.name and x.name < y.name end -- Sell's have no name
 		if reversed then return a > b end
 		return a < b
 	end
 	function panel.Sort()
 		table.sort(panel.data, Before)
 		for i, h in ipairs(panel.headers) do
-			local arrow = h.arrow
-			if i == column then
-				arrow:SetTexCoord(0, 0.5625, reversed and 1 or 0, reversed and 0 or 1)
-				arrow:Show()
-			else
-				arrow:Hide()
-			end
+			h.arrow:SetTexCoord(0, 0.5625, reversed and 1 or 0, reversed and 0 or 1)
+			SetShown(h.arrow, i == column)
 		end
 	end
 
@@ -523,10 +512,8 @@ local function List(panel, name, layout, fill, onClick)
 				row:SetWidth(layout.row[long and 2 or 1])
 				row.hover:SetWidth(layout.hover[long and 2 or 1])
 				fill(row, entry)
-				row:Show()
-			else
-				row:Hide()
 			end
+			SetShown(row, entry)
 		end
 	end
 	scroll:SetScript("OnVerticalScroll", function(self, offset)
@@ -612,18 +599,14 @@ local function List(panel, name, layout, fill, onClick)
 	return Update
 end
 
-local function FillRow(row, entry, unit)
-	row.icon:SetTexture(entry.texture)
-	row.name:SetText(entry.name)
-	local c = ITEM_QUALITY_COLORS[entry.quality or 1]
+local function FillRow(row, item, unit)
+	row.icon:SetTexture(item.texture)
+	row.name:SetText(item.name)
+	local c = ITEM_QUALITY_COLORS[item.quality or 1]
 	row.name:SetTextColor(c.r, c.g, c.b)
 	if row.skin then row.skin(c) end
-	if unit then
-		MoneyFrame_Update(row.money:GetName(), math.floor(unit + 0.5))
-		row.money:Show()
-	else
-		row.money:Hide()
-	end
+	if unit then MoneyFrame_Update(row.money:GetName(), math.floor(unit + 0.5)) end
+	SetShown(row.money, unit)
 end
 
 local PARTS = { "TopLeft", "Top", "TopRight", "BotLeft", "Bot", "BotRight" }
@@ -683,10 +666,8 @@ local function Categories(p)
 				b:SetWidth(#lines > COUNT and 136 or p.filterWidth or 156)
 				FilterButton_SetType(b, line[1], line[2], line[4])
 				if chosen[line[1]] == line[3] then b:LockHighlight() else b:UnlockHighlight() end
-				b:Show()
-			else
-				b:Hide()
 			end
+			SetShown(b, line)
 		end
 	end
 	scroll:SetScript("OnVerticalScroll", function(self, offset)
@@ -790,12 +771,16 @@ local function CreateBuy()
 	local quantityText = Label(p, "GameFontHighlightSmall", "Quantity", "RIGHT", quantity, "LEFT", -10, 0)
 	p.strip = Label(p, "GameFontHighlightSmall", "", "LEFT", quantity, "RIGHT", 12, 0)
 
+	-- different items can share a name, and the id alone does not tell "of the Bear" from "of the Eagle"
+	local function Key(name, link) return name .. ":" .. (ItemId(link) or "") end
+
 	-- a different item starts again at 1; the key survives a refresh
 	local picked
 	local function Select(item)
 		selected = item
-		if item.key ~= picked or quantity:GetNumber() == 0 then
-			picked = item.key
+		local key = Key(item.name, item.link)
+		if key ~= picked or quantity:GetNumber() == 0 then
+			picked = key
 			quantity:SetNumber(1)
 		end
 	end
@@ -827,17 +812,17 @@ local function CreateBuy()
 			local name, texture, count, quality, usable, level, _, _, buyout, _, _, owner = GetAuctionItemInfo("list", i)
 			if not name then return end
 			local link = GetAuctionItemLink("list", i)
-			local id = ItemId(link)
-			local key = name .. ":" .. (id or "") -- the id alone does not tell "of the Bear" from "of the Eagle"
+			local key = Key(name, link)
 			local item = byKey[key]
 			if not item then
-				item = { name = name, id = id, key = key, link = link, texture = texture, quality = quality,
-					level = level, usable = usable, available = 0, auctions = {} }
+				-- 8 fields with `dirty`: a ninth would double the size of the table
+				item = { name = name, link = link, texture = texture, quality = quality,
+					level = level, usable = usable, available = 0 }
 				byKey[key] = item
 				items[#items + 1] = item
 			end
 			if buyout and buyout > 0 and owner ~= me then
-				item.auctions[#item.auctions + 1] = Pack(count, buyout, page)
+				item[#item + 1] = Pack(count, buyout, page)
 				item.available, item.dirty = item.available + count, true
 			end
 		end, function(complete)
@@ -846,13 +831,13 @@ local function CreateBuy()
 			if not complete then return end
 			if #items == 0 then Status(p, BROWSE_NO_RESULTS) end
 			-- an exact match needs no click, unless several items share the name
-			local match, matches = nil, 0
-			for _, item in ipairs(items) do
-				if item.key == keep then
-					match, matches = item, 1
-					break
-				elseif item.name:lower() == term:lower() then
-					match, matches = item, matches + 1
+			local match, matches = byKey[keep], 1
+			if not match then
+				local name = term:lower()
+				matches = 0
+				for _, item in ipairs(items) do
+					-- lengths first: lower() makes a new string
+					if #item.name == #name and item.name:lower() == name then match, matches = item, matches + 1 end
 				end
 			end
 			if matches == 1 then Select(match) end
@@ -882,14 +867,14 @@ local function CreateBuy()
 
 	p.buyButton = Button(p, "HagglethornBuyButton", "Buy", 80, function()
 		quantity:ClearFocus()
-		local want = quantity:GetNumber()
-		if #ns.Plan(selected, want) > 0 then Purchase(selected, want) end
+		Purchase(selected, quantity:GetNumber())
 	end)
 	p.buyButton:SetPoint("RIGHT", p.close, "LEFT")
 	p.refresh = Button(p, nil, REFRESH or "Refresh", 80, function() p:Reload() end)
 	p.refresh:SetPoint("RIGHT", p.buyButton, "LEFT")
 
 	local function UpdateForm()
+		if Buying() then return p.buyButton:Disable() end -- the strip shows the progress
 		local total, can = "", false
 		local want = quantity:GetNumber()
 		if selected and want > 0 then
@@ -902,7 +887,7 @@ local function CreateBuy()
 				if got < want then total = total .. " |cffff2020all|r" end
 			end
 		end
-		if not Buying() then p.strip:SetText(total) end
+		p.strip:SetText(total)
 		SetEnabled(p.buyButton, can and not job and not Busy())
 	end
 	quantity:SetScript("OnTextChanged", UpdateForm)
@@ -918,7 +903,7 @@ local function CreateBuy()
 			function(item) return item.quality or 1 end,
 			function(item) return item.level or 0 end,
 			function(item) return item.available end,
-			function(item) return #item.auctions end,
+			function(item) return #item end,
 			function(item) return UnitPrice(item) or math.huge end,
 		},
 		nameWidth = 167, cellHeight = 32, cells = { { 205, 52 }, { 267, 65 }, { 345, 78 } },
@@ -929,7 +914,7 @@ local function CreateBuy()
 		if item.level and item.level > UnitLevel("player") then level = RED_FONT_COLOR_CODE .. level .. FONT_COLOR_CODE_CLOSE end
 		row.cells[1]:SetText(level)
 		row.cells[2]:SetText(item.available)
-		row.cells[3]:SetText(#item.auctions)
+		row.cells[3]:SetText(#item)
 		if item.usable then row.icon:SetVertexColor(1, 1, 1) else row.icon:SetVertexColor(1, 0.1, 0.1) end
 		if row.selected then row:LockHighlight() else row:UnlockHighlight() end
 	end, function(item)
@@ -940,7 +925,7 @@ local function CreateBuy()
 	end)
 
 	function p:Reload()
-		Search(selected and selected.key or "")
+		Search(selected and Key(selected.name, selected.link) or "")
 	end
 
 	function p:Update()
@@ -1136,25 +1121,17 @@ local function CreateSell()
 			end
 		end
 		info:SetText(text:sub(2)) -- every line starts with a line break
-		if item and item.have > 1 then
-			quantity:Show()
-			size:Show()
+		local several = item and item.have > 1
+		if several then
 			maxItems:Refresh()
 			maxStack:Refresh()
-			slotCount:SetText(item.have)
-		else
-			quantity:Hide()
-			size:Hide()
-			slotCount:SetText("")
 		end
+		SetShown(quantity, several)
+		SetShown(size, several)
+		slotCount:SetText(several and item.have or "")
 		MoneyFrame_Update("HagglethornTotal", total)
-		if total > 0 then
-			totalText:Show()
-			totalMoney:Show()
-		else
-			totalText:Hide()
-			totalMoney:Hide()
-		end
+		SetShown(totalText, total > 0)
+		SetShown(totalMoney, total > 0)
 		MoneyFrame_Update("HagglethornDeposit", fee)
 		SetEnabled(p.create, can and not job and not post)
 	end
@@ -1195,7 +1172,7 @@ local function CreateSell()
 		},
 		nameWidth = 230, cellHeight = 28, cells = { { 279, 104 } },
 	}, function(row, a)
-		FillRow(row, a, a.buyout > 0 and a.buyout / a.count)
+		FillRow(row, p.data, a.buyout > 0 and a.buyout / a.count)
 		row.count:SetText(a.count > 1 and a.count or "")
 		row.cells[1]:SetText(a.owner or "")
 	end, function(a) -- go 10 copper under the clicked auction
@@ -1212,7 +1189,8 @@ local function CreateSell()
 	end
 
 	local function Market()
-		local found = {}
+		-- what every auction has in common is kept once
+		local found = { name = item.name, texture = item.texture, quality = item.quality }
 		item.scanned = false
 		p.data = found
 		if Busy() then
@@ -1221,11 +1199,10 @@ local function CreateSell()
 		end
 		local name, id = item.name, item.id
 		Scan(p, name, function(i)
-			local listed, texture, count, quality, _, _, _, _, buyout, _, _, owner = GetAuctionItemInfo("list", i)
+			local listed, _, count, _, _, _, _, _, buyout, _, _, owner = GetAuctionItemInfo("list", i)
 			local link = GetAuctionItemLink("list", i)
 			if listed == name and (not id or ItemId(link) == id) then
-				found[#found + 1] = { name = name, texture = texture, count = count, quality = quality,
-					buyout = buyout or 0, owner = owner, link = link }
+				found[#found + 1] = { count = count, buyout = buyout or 0, owner = owner, link = link }
 			end
 		end, function(complete)
 			p.Sort()
@@ -1260,7 +1237,7 @@ local function CreateSell()
 			Status(p, "Right-click an item in your bags, or drag it into the slot.")
 		elseif not item or item.name ~= name or item.id ~= id then
 			local _, _, _, _, _, _, _, max, _, _, vendor = GetItemInfo(link or name)
-			item = { name = name, id = id, max = max or count, vendor = vendor or 0, have = math.max(GetItemCount(link or name), count) }
+			item = { name = name, id = id, texture = texture, quality = quality, max = max or count, vendor = vendor or 0, have = math.max(GetItemCount(link or name), count) }
 			SetSlot(texture, name, quality)
 			quantity:SetNumber(count)
 			size:SetNumber(count)
@@ -1608,7 +1585,10 @@ events:RegisterEvent("AUCTION_MULTISELL_UPDATE")
 events:RegisterEvent("AUCTION_MULTISELL_FAILURE")
 events:SetScript("OnEvent", function(_, event, msg, arg2)
 	if event == "AUCTION_HOUSE_SHOW" then
-		if not buy and AuctionFrame then Setup() end
+		if not buy and AuctionFrame then
+			Setup()
+			Setup = nil -- runs once: lets go of all the code that built the tabs
+		end
 	elseif not buy then
 		return
 	elseif event == "AUCTION_HOUSE_CLOSED" then
