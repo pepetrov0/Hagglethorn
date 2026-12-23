@@ -925,7 +925,8 @@ local function CreateSell()
 	local p = Panel("Sell Items", { "Auction-TopLeft", "Auction-Top", "Auction-TopRight", "Auction-BotLeft", "Auction-Bot", "Auction-BotRight" })
 	local item -- what sits in the game's sell slot
 	local post -- set while an incomplete stack waits for the full ones to be listed
-	local duration = 3
+	HagglethornDB = HagglethornDB or {}
+	local duration = HagglethornDB.duration or 3
 
 	local tabText = Label(p, "GameFontHighlightSmall", CREATE_AUCTION, "TOP", p, "TOPLEFT", 121, -55)
 	local itemText = Label(p, "GameFontNormalSmall", AUCTION_ITEM, "TOPLEFT", 25, -80)
@@ -997,7 +998,12 @@ local function CreateSell()
 
 	local slotCount = Label(slot, "NumberFontNormal", "", "BOTTOMRIGHT", -5, 2)
 
-	local info = Label(p, "GameFontHighlightSmall", "", "TOPLEFT", 25, -224)
+	local price = CreateFrame("Frame", "HagglethornUnitPrice", p, "MoneyInputFrameTemplate")
+	price:SetPoint("TOPLEFT", 33, -228)
+	local priceText = Label(price, "GameFontNormalSmall", "Unit Price", "BOTTOMLEFT", price, "TOPLEFT", -8, 3)
+	local shown = 0 -- what the addon last put in the price box; anything else was typed
+
+	local info = Label(p, "GameFontHighlightSmall", "", "TOPLEFT", 25, -253)
 	info:SetWidth(180)
 	info:SetJustifyH("LEFT")
 	info:SetSpacing(4)
@@ -1019,8 +1025,26 @@ local function CreateSell()
 		if n < 1 or q < 1 or n > item.max or q > item.have then return end
 		return math.floor(q / n), n, q % n
 	end
+	-- for a stack, never less than a vendor pays, and whether it had to be raised to that; nil without a price
 	local function Price(count)
-		return item.scanned and ns.SellPrice(item.best, item.cut, count)
+		local total
+		if item.price then
+			total = item.price * count
+		elseif item.scanned then
+			total = ns.SellPrice(item.best, item.cut, count)
+		end
+		if not total or total == 0 then return end
+		local least = item.vendor * count
+		return math.min(math.max(total, least), 2147483647), total < least -- the most the game can hold
+	end
+	-- the suggestion, until a price is typed
+	local function ShowPrice()
+		if item and item.price then return end
+		shown = 0
+		if item and item.scanned and item.best then
+			shown = math.max(1, item.vendor, math.floor(item.best - item.cut + 0.5))
+		end
+		if MoneyInputFrame_GetCopper(price) ~= shown then MoneyInputFrame_SetCopper(price, shown) end
 	end
 
 	p.create = Button(p, "HagglethornCreateButton", CREATE_AUCTION, 191, function()
@@ -1031,7 +1055,7 @@ local function CreateSell()
 			return
 		end
 		if rest > 0 then
-			post = { name = item.name, id = item.id, batch = full, count = rest, price = Price(rest), duration = duration, time = 0 }
+			post = { name = item.name, id = item.id, batch = full, count = rest, price = (Price(rest)), duration = duration, time = 0 }
 			p.poster:Show()
 		end
 		local each = Price(n)
@@ -1045,10 +1069,10 @@ local function CreateSell()
 	p.status = Label(p, "GameFontHighlightSmall", "", "BOTTOMLEFT", 225, 20)
 
 	local function UpdateForm()
+		ShowPrice()
 		local text, fee, total, can = "", 0, 0, false
 		if item then
 			local full, n, rest = Split()
-			text = ("You have: %d"):format(item.have)
 			if size:GetNumber() > item.max then
 				text = text .. ("\n|cffff2020Stacks hold %d.|r"):format(item.max)
 			elseif quantity:GetNumber() > item.have then
@@ -1064,10 +1088,13 @@ local function CreateSell()
 					fee = fee + CalculateAuctionDeposit(duration, rest, 1)
 					total = total + (Price(rest) or 0)
 				end
+				if select(2, Price(1)) then
+					text = text .. "\n|cffff2020Too cheap, using vendor price.|r"
+				end
 				can = total > 0 and fee <= GetMoney()
 			end
 		end
-		info:SetText(text)
+		info:SetText(text:sub(2)) -- every line starts with a line break
 		if item and item.have > 1 then
 			quantity:Show()
 			size:Show()
@@ -1092,13 +1119,18 @@ local function CreateSell()
 	end
 	quantity:SetScript("OnTextChanged", UpdateForm)
 	size:SetScript("OnTextChanged", UpdateForm)
+	MoneyInputFrame_SetOnValueChangedFunc(price, function()
+		local typed = MoneyInputFrame_GetCopper(price)
+		if item and typed ~= shown then item.price = typed end
+		UpdateForm()
+	end)
 
 	UIDropDownMenu_Initialize(drop, function()
 		for i, label in ipairs(DURATIONS) do
 			local entry = UIDropDownMenu_CreateInfo()
 			entry.text, entry.checked = label, i == duration
 			entry.func = function()
-				duration = i
+				duration, HagglethornDB.duration = i, i
 				UIDropDownMenu_SetText(drop, label)
 				UpdateForm()
 			end
@@ -1125,6 +1157,11 @@ local function CreateSell()
 		FillRow(row, a, a.buyout > 0 and a.buyout / a.count)
 		row.count:SetText(a.count > 1 and a.count or "")
 		row.cells[1]:SetText(a.owner or "")
+	end, function(a) -- go 10 copper under the clicked auction
+		if not item or a.buyout == 0 then return end -- bid only
+		item.price = math.max(1, math.floor(a.buyout / a.count) - 10)
+		MoneyInputFrame_SetCopper(price, item.price)
+		UpdateForm()
 	end)
 
 	function p:Update()
@@ -1155,12 +1192,16 @@ local function CreateSell()
 			if complete then
 				item.scanned = true
 				item.best, item.cut = ns.Undercut(found, UnitName("player"))
-				if not item.best then Status(p, "Nobody is selling this. Use the Auctions tab.") end
+				if not item.best then Status(p, "Nobody is selling this. Enter a unit price.") end
 			end
 		end)
 	end
 
-	p.Reload = Market
+	-- back to the suggested price
+	function p:Reload()
+		item.price = nil
+		Market()
+	end
 
 	-- called when the sell slot changes and when the tab is opened
 	function p:Item()
@@ -1177,8 +1218,8 @@ local function CreateSell()
 			if job and job.panel == p then Stop() end
 			Status(p, "Right-click an item in your bags, or drag it into the slot.")
 		elseif not item or item.name ~= name or item.id ~= id then
-			local _, _, _, _, _, _, _, max = GetItemInfo(link or name)
-			item = { name = name, id = id, max = max or count, have = math.max(GetItemCount(link or name), count) }
+			local _, _, _, _, _, _, _, max, _, _, vendor = GetItemInfo(link or name)
+			item = { name = name, id = id, max = max or count, vendor = vendor or 0, have = math.max(GetItemCount(link or name), count) }
 			SetSlot(texture, name, quality)
 			quantity:SetNumber(count)
 			size:SetNumber(count)
@@ -1259,7 +1300,7 @@ local function CreateSell()
 	end
 
 	p.ui = { tabText = tabText, itemText = itemText, quantity = quantity, quantityText = quantityText, size = size,
-		sizeText = sizeText, info = info, drop = drop, durationText = durationText, depositText = depositText }
+		sizeText = sizeText, price = price, priceText = priceText, info = info, drop = drop, durationText = durationText, depositText = depositText }
 	ExplainBusy(p.refresh)
 	p.buttons = { maxItems, maxStack, p.create, p.refresh, p.close }
 	return p
@@ -1413,7 +1454,7 @@ local function Skin()
 	List(sell, 219, -49, 588, 338, { 601, 580 }, { 224, 203 })
 
 	S:HandleDropDownBox(u.drop)
-	EditBoxes(u.quantity, u.size)
+	EditBoxes(u.quantity, u.size, HagglethornUnitPriceGold, HagglethornUnitPriceSilver, HagglethornUnitPriceCopper)
 
 	u.tabText:Point("TOP", sell, "TOPLEFT", 115, -32)
 	u.itemText:Point("TOPLEFT", 25, -56)
@@ -1439,7 +1480,9 @@ local function Skin()
 	u.size.backdrop:SetAllPoints()
 	u.size:Point("TOPLEFT", u.quantity, "BOTTOMLEFT", 0, -19)
 	u.sizeText:Point("BOTTOMLEFT", u.size, "TOPLEFT", -9, 2)
-	u.info:Point("TOPLEFT", 25, -201)
+	u.price:Point("TOPLEFT", 34, -212)
+	u.priceText:Point("BOTTOMLEFT", u.price, "TOPLEFT", -9, 2)
+	u.info:Point("TOPLEFT", 25, -236)
 
 	u.drop:Point("BOTTOMRIGHT", sell, "BOTTOMLEFT", 216, 109)
 	u.durationText:Point("LEFT", u.drop, "RIGHT", -190, 3)
@@ -1467,6 +1510,11 @@ local function ArrangeTabs()
 	Place(AuctionFrameTab3, "TOPLEFT", sell.tab, "TOPRIGHT", gap, 0)
 	AuctionFrameTab1:Hide()
 	AuctionFrameTab2:Hide()
+	-- a tab another addon put after Sell would cover Auctions
+	for i = sell.tab:GetID() + 1, AuctionFrame.numTabs do
+		local tab = _G["AuctionFrameTab" .. i]
+		if tab and select(2, tab:GetPoint(1)) == sell.tab then Place(tab, "TOPLEFT", AuctionFrameTab3, "TOPRIGHT", gap, 0) end
+	end
 end
 
 local function Setup()
@@ -1474,6 +1522,10 @@ local function Setup()
 	AddTab("Buy", buy)
 	AddTab("Sell", sell)
 	for i = 1, AuctionFrame.numTabs do _G["AuctionFrameTab" .. i]:HookScript("OnClick", OnTab) end
+	-- tabs that other addons add later
+	hooksecurefunc("PanelTemplates_SetTab", function(frame, id)
+		if frame == AuctionFrame and id ~= buy.tab:GetID() and id ~= sell.tab:GetID() then OnTab(_G["AuctionFrameTab" .. id]) end
+	end)
 	AuctionFrame:HookScript("OnHide", OnTab) -- not a tab, so both panels hide
 
 	-- shift-click an item to search for it
@@ -1485,6 +1537,11 @@ local function Setup()
 	local ok, err = pcall(Skin) -- a modified ElvUI must not break the addon
 	if not ok then geterrorhandler()(err) end
 	ArrangeTabs()
+	-- again on the next frame, once other addons have added theirs
+	buy:SetScript("OnUpdate", function(self)
+		self:SetScript("OnUpdate", nil)
+		ArrangeTabs()
+	end)
 
 	-- Blizzard opens on Browse every time; go on to Buy. The first window is already open by now.
 	AuctionFrame:HookScript("OnShow", function() buy.tab:Click() end)

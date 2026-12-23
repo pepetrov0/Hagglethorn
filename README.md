@@ -35,12 +35,18 @@ While another addon is searching the auction house, searching, refreshing and bu
 
 1. Right-click an item in your bags, or drag it into the slot.
 2. Set the number of items to sell (each **Maximum** button fills in the most your bags and the item allow), the stack size and the duration.
-3. Check the total and click **Create Auction**.
+3. Check the unit price, type your own, or click an auction in the list to go 10 copper per unit under it. Then check the total and click **Create Auction**. The duration is remembered.
 
 Items are listed in full stacks, and any remainder as one smaller stack, which you confirm with **Accept** once the full ones are up.
 
-The price is set for you: 1% under the cheapest buyout per unit but never more than 10 copper under, or equal to it if the cheapest is yours. The starting bid equals the buyout. If nobody is selling the item, use the Auctions tab.
+The suggested price is 1% under the cheapest buyout per unit but never more than 10 copper under, or equal to it if the cheapest is yours. The starting bid equals the buyout. If nobody is selling the item, enter a unit price yourself. **Refresh** checks the market again and brings the suggestion back.
+
+Nothing is listed for less than a vendor pays: a lower price is raised to the vendor price, with a warning. The auction house also takes a cut of the sale, so a vendor is then the better deal.
 
 ## Development
 
 `lua5.1 test.lua` runs the addon against a fake auction house.
+
+## License
+
+[MIT](LICENSE)

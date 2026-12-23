@@ -1,7 +1,7 @@
 -- Self-check outside the game, not in the TOC: lua5.1 test.lua
 -- A fake auction house drives the real addon: tabs, search, buy and sell.
 local noop = function() end
-local frames = {}
+local frames, labels = {}, {}
 
 local function Widget(name)
 	local w = { shown = true, scripts = {}, text = "", name_ = name }
@@ -24,14 +24,21 @@ local function Widget(name)
 	function w:SetTexture(t) self.texture = t end
 	function w:GetNumber() return tonumber(self.text) or 0 end
 	function w:GetName() return self.name_ end
+	function w:SetID(id) self.id = id end
+	function w:GetID() return self.id end
+	function w:SetPoint(...) self.point = { ... } end
+	function w:GetPoint() return unpack(self.point) end
 	function w:Enable() self.enabled = true end
 	function w:Disable() self.enabled = false end
 	function w:CreateTexture() return Widget() end
-	function w:CreateFontString() return Widget() end
+	function w:CreateFontString()
+		labels[#labels + 1] = Widget()
+		return labels[#labels]
+	end
 	return setmetatable(w, { __index = function() return noop end })
 end
 
-local sellItem, sellId = nil, 1
+local sellItem, sellId, vendor = nil, 1, 0
 function CreateFrame(_, name, _, template)
 	-- this template looks its textures up by name
 	assert(name or template ~= "UIPanelButtonTemplate2", "UIPanelButtonTemplate2 needs a name")
@@ -49,6 +56,10 @@ AuctionFrame = Widget()
 AuctionFrame.numTabs = 3
 for i = 1, 3 do _G["AuctionFrameTab" .. i] = Widget() end
 for _, part in ipairs({ "TopLeft", "Top", "TopRight", "BotLeft", "Bot", "BotRight" }) do _G["AuctionFrame" .. part] = Widget() end
+function PanelTemplates_SetTab() end
+function MoneyInputFrame_GetCopper(f) return f.copper or 0 end
+function MoneyInputFrame_SetCopper(f, v) f.copper = v; f.changed() end
+function MoneyInputFrame_SetOnValueChangedFunc(f, fn) f.changed = fn end
 function PanelTemplates_SetNumTabs(f, n) f.numTabs = n end
 
 local log, popup, posted, money = {}, nil, nil, 100000
@@ -87,11 +98,15 @@ function hooksecurefunc(name, hook)
 	-- hook first: the game answers a query later, while the fake house does so at once
 	_G[name] = function(...) hook(...) old(...) end
 end
+local menus, texts = {}, {}
+UIDropDownMenu_Initialize = function(f, fn) menus[f:GetName()] = fn end
+UIDropDownMenu_SetText = function(f, t) texts[f:GetName()] = t end
+UIDropDownMenu_CreateInfo = function() return {} end
 FauxScrollFrame_GetOffset = function() return 0 end
 GetCoinTextureString = tostring
 GetMoney = function() return money end
 UnitName = function() return "Me" end
-GetItemInfo = function(name) name = name:gsub("^item:%d+:", "") return name, "item:1:" .. name, 1, 1, 1, "", "", 20 end
+GetItemInfo = function(name) name = name:gsub("^item:%d+:", "") return name, "item:1:" .. name, 1, 1, 1, "", "", 20, "", "", vendor end
 GetItemCount = function() return 40 end
 GetAuctionSellItemInfo = function() if sellItem then return sellItem, "tex", 10, 1 end end
 CalculateAuctionDeposit = function() return 5 end
@@ -215,6 +230,7 @@ end
 
 Fire("AUCTION_HOUSE_SHOW")
 assert(AuctionFrame.numTabs == 5)
+local arrange = frames[4] -- the Buy panel
 assert(not AuctionFrameTab1.shown and not AuctionFrameTab2.shown)
 assert(AuctionFrameTopLeft.texture == "Interface\\AuctionFrame\\UI-AuctionFrame-Browse-TopLeft") -- opens on Buy
 
@@ -549,13 +565,102 @@ Click("HagglethornCreateButton")
 assert(posted[1] == 891)
 AuctionFrameTab4:Click()
 
+-- never below the vendor price, with a warning
+local function Warned()
+	for _, f in ipairs(labels) do if f.text:find("Too cheap", 1, true) then return true end end
+	return false
+end
+local function Sell(name, stacks, pays)
+	sellItem, house, vendor = nil, stacks, pays
+	Fire("NEW_AUCTION_UPDATE")
+	sellItem = name
+	Fire("NEW_AUCTION_UPDATE")
+	Run()
+	HagglethornSellQuantity:SetNumber(20)
+	HagglethornStackSize:SetNumber(20)
+end
+AuctionFrameTab5:Click()
+Sell("Linen Cloth", { { "Linen Cloth", 1, 1, "A" } }, 13)
+assert(Warned() and HagglethornUnitPrice.copper == 13)
+Click("HagglethornCreateButton")
+assert(posted[1] == 260 and posted[2] == 260)
+
+-- a typed price wins, survives a tab change, and is floored too
+Sell("Linen Cloth", { { "Linen Cloth", 1, 100, "A" } }, 13)
+assert(not Warned() and HagglethornUnitPrice.copper == 99)
+MoneyInputFrame_SetCopper(HagglethornUnitPrice, 500)
+AuctionFrameTab4:Click()
+AuctionFrameTab5:Click()
+assert(HagglethornUnitPrice.copper == 500)
+Click("HagglethornCreateButton")
+assert(posted[1] == 10000)
+MoneyInputFrame_SetCopper(HagglethornUnitPrice, 5)
+assert(Warned() and HagglethornUnitPrice.copper == 5) -- what was typed stays
+Click("HagglethornCreateButton")
+assert(posted[1] == 260)
+MoneyInputFrame_SetCopper(HagglethornUnitPrice, 0)
+assert(not HagglethornCreateButton.enabled)
+MoneyInputFrame_SetCopper(HagglethornUnitPrice, 2000000000)
+Click("HagglethornCreateButton")
+assert(posted[1] == 2147483647)
+HagglethornSellRefresh:Click()
+Run()
+assert(HagglethornUnitPrice.copper == 99)
+
+-- clicking an auction goes 10 copper per unit under it; one without a buyout does nothing
+Sell("Linen Cloth", { { "Linen Cloth", 1, 100, "A" }, { "Linen Cloth", 2, 1000, "B" }, { "Linen Cloth", 3, 0, "C" }, { "Linen Cloth", 4, 20, "D" } }, 0)
+local function ClickStack(count)
+	for _, f in ipairs(Rows()) do if f.entry.count == count then return f:Click() end end
+	error("no such row")
+end
+ClickStack(2)
+assert(HagglethornUnitPrice.copper == 490)
+ClickStack(3)
+assert(HagglethornUnitPrice.copper == 490)
+Click("HagglethornCreateButton")
+assert(posted[1] == 9800)
+ClickStack(4)
+assert(HagglethornUnitPrice.copper == 1) -- never below 1 copper
+
+-- nobody is selling: a typed price is enough, and the next item does not inherit it
+Sell("Rare Thing", {}, 0)
+assert(not HagglethornCreateButton.enabled)
+MoneyInputFrame_SetCopper(HagglethornUnitPrice, 700)
+Click("HagglethornCreateButton")
+assert(posted[1] == 14000)
+Sell("Other Thing", {}, 0)
+assert(HagglethornUnitPrice.copper == 0 and not HagglethornCreateButton.enabled)
+
+-- a tab added later hides ours, and does not cover Auctions
+AuctionFrameTab6 = Widget()
+AuctionFrameTab6:SetPoint("LEFT", AuctionFrameTab5, "RIGHT", -8, 0)
+AuctionFrame.numTabs = 6
+arrange.scripts.OnUpdate(arrange)
+assert(not arrange.scripts.OnUpdate) -- only once
+assert(select(2, AuctionFrameTab6:GetPoint()) == AuctionFrameTab3)
+assert(rightClickSells)
+PanelTemplates_SetTab(AuctionFrame, 6)
+assert(not rightClickSells)
+local listings = #listed
+Fire("NEW_AUCTION_UPDATE")
+assert(not driver.shown and #listed == listings)
+AuctionFrame.numTabs = 5
+sellItem = nil
+AuctionFrameTab4:Click()
+
 -- an empty search stops the running one and leaves Refresh on the last real search
 HagglethornSearchButton:Click()
 driver.scripts.OnUpdate(driver, 0.1)
 HagglethornSearch:SetText("")
 reset:Click()
 HagglethornSearchButton:Click()
-assert(not driver.shown and not HagglethornBuyButton.enabled and not Rows()[1].entry.key) -- only Sell's row is left
+assert(not driver.shown and not HagglethornBuyButton.enabled and #Rows() == 0)
+
+-- the duration is saved, and the copy loaded below starts with it
+UIDropDownMenu_AddButton = function(entry) if entry.text == "12 Hours" then entry.func() end end
+menus.HagglethornDuration()
+assert(HagglethornDB.duration == 1)
+texts = {}
 
 -- the ElvUI skin runs against a second copy of the addon without raising anything
 function geterrorhandler() return error end
@@ -573,4 +678,5 @@ end
 assert(loadfile("Hagglethorn.lua"))("Hagglethorn", {})
 events = frames[#frames]
 Fire("AUCTION_HOUSE_SHOW")
+assert(texts.HagglethornDuration == "12 Hours")
 print("ok")

@@ -4,5 +4,6 @@
 ## Author: Petar Petrov
 ## Version: 0.1.3
 ## OptionalDeps: ElvUI
+## SavedVariables: HagglethornDB
 
 Hagglethorn.lua
