@@ -98,6 +98,8 @@ CalculateAuctionDeposit = function() return 5 end
 ERR_AUCTION_STARTED = "Auction created."
 local listed = {}
 StartAuction = function(...) assert(clicked, "blocked: no click"); posted = { ... }; listed[#listed + 1] = posted end
+local rightClickSells
+SetAuctionsTabShowing = function(on) rightClickSells = on end
 GetContainerNumSlots = function(bag) return bag == 0 and 1 or 0 end
 GetContainerItemLink = function() return "item:1:Linen Cloth" end
 GetContainerItemInfo = function() return "tex", 5, false end
@@ -156,16 +158,10 @@ local picks, got, cost = ns.Plan(Item({ 20, 2000 }, { 1, 50 }), 2)
 assert(#picks == 2 and got == 21 and cost == 2050) -- cheapest per unit first, stacks whole
 picks, got, cost = ns.Plan(Item({ 1000, 2000000000 }), 1)
 assert(got == 1000 and cost == 2000000000) -- the largest stack and price survive packing
--- each auction counts as 10s more: a full stack beats slightly cheaper singles, but not much cheaper ones
-picks, got, cost = ns.Plan(Item({ 1, 9800 }, { 1, 9800 }, { 20, 200000 }), 20)
-assert(#picks == 1 and got == 20 and cost == 200000) -- the fee is not part of the total
-picks = ns.Plan(Item({ 1, 8500 }, { 20, 200000 }), 20)
-assert(#picks == 2 and picks[1] == ns.Pack(1, 8500))
-picks = ns.Plan(Item({ 1, 29900000 }, { 5, 150000000 }), 5) -- 2990g against 3000g
-assert(picks[1] == ns.Pack(1, 29900000))
--- a tie goes to the larger stack, with or without the fee
-picks = ns.Plan(Item({ 1, 1000 }, { 2, 3000 }), 2)
-assert(picks[1] == ns.Pack(2, 3000))
+-- cheapest per unit first, however small the difference
+picks, got, cost = ns.Plan(Item({ 20, 200000 }, { 1, 9900 }, { 1, 9800 }), 22)
+assert(#picks == 3 and picks[1] == ns.Pack(1, 9800) and picks[2] == ns.Pack(1, 9900) and got == 22 and cost == 219700)
+-- a tie goes to the larger stack
 picks = ns.Plan(Item({ 1, 1000 }, { 2, 2000 }), 2)
 assert(#picks == 1 and picks[1] == ns.Pack(2, 2000))
 -- and only while it fits in what is missing
@@ -173,6 +169,11 @@ picks, got = ns.Plan(Item({ 1, 100 }, { 1, 100 }, { 20, 2000 }), 1)
 assert(#picks == 1 and got == 1)
 picks, got = ns.Plan(Item({ 1, 100 }, { 1, 100 }, { 20, 2000 }, { 20, 2000 }), 22)
 assert(#picks == 3 and got == 22)
+-- a larger stack is not taken for being cheaper per unit, only when nothing smaller is left: then the lowest price
+picks, got, cost = ns.Plan(Item({ 1, 100 }, { 20, 1980 }), 1)
+assert(#picks == 1 and got == 1 and cost == 100)
+picks, got, cost = ns.Plan(Item({ 5, 100000 }, { 20, 380000 }), 1)
+assert(#picks == 1 and got == 5 and cost == 100000)
 picks, got = ns.Plan(Item({ 1, 100 }, { 20, 2000 }), 50)
 assert(#picks == 2 and got == 21) -- not enough for sale: all of it
 local function Price(auctions, size, me)
@@ -230,7 +231,7 @@ HagglethornSearch:SetText("copper ore")
 HagglethornSearchButton:Click()
 Run()
 assert(asked[7] == nil and asked[8] == nil) -- unfiltered means nil, not 0
-HagglethornQuantity:SetNumber(12)
+HagglethornQuantity:SetNumber(15)
 assert(HagglethornBuyButton.enabled)
 Click("HagglethornBuyButton")
 Run()
@@ -248,6 +249,16 @@ for _, f in ipairs(Rows()) do -- the row drops the stacks just bought, and never
 		assert(f.entry.available == 60 and #f.entry.auctions == 60)
 	end
 end
+
+-- the cheapest on the page is offered first, wherever it is listed
+house, bids = { { "Copper Ore", 1, 300, "A" }, { "Copper Ore", 1, 100, "B" }, { "Copper Ore", 1, 200, "C" } }, {}
+HagglethornSearchButton:Click()
+Run()
+HagglethornQuantity:SetNumber(3)
+Click("HagglethornBuyButton")
+Run()
+assert(#bids == 3 and bids[1][3] == 100 and bids[2][3] == 200 and bids[3][3] == 300)
+for i = 1, 60 do house[i] = { "Copper Ore", 1, 500, "A" } end
 
 -- cancelling the question buys nothing
 house[#house + 1] = { "Copper Ore", 2, 100, "D" }
@@ -329,6 +340,7 @@ assert(asked[4] == 2 and asked[5] == 2)
 house = { { "Linen Cloth", 20, 2000, "A" }, { "Linen Cloth", 1, 300, "B" } }
 sellItem = "Linen Cloth"
 AuctionFrameTab5:Click()
+assert(rightClickSells)
 assert(not HagglethornCreateButton.enabled) -- still checking prices
 Run()
 assert(HagglethornCreateButton.enabled)
@@ -376,6 +388,7 @@ assert(not HagglethornCreateButton.enabled)
 sellItem = "Linen Cloth"
 Fire("NEW_AUCTION_UPDATE")
 AuctionFrameTab1:Click()
+assert(not rightClickSells)
 assert(not driver.shown and not HagglethornCreateButton.enabled)
 AuctionFrameTab5:Click()
 Run()

@@ -25,15 +25,15 @@ With it enabled you cannot place bids or see the auctions you have bid on. Buy p
 
 1. Type an item name (or shift-click an item), or pick a category, and click **Search**. Level, rarity and usable filters narrow the search.
 2. Pick the item and enter a quantity in the bottom bar. You see the total before you buy. Click a column header to sort, and again to reverse.
-3. Click **Buy**, then **Accept** for each auction. The game requires a click for every purchase. The cheapest stacks per unit are chosen, counting each auction as 10s more for the extra click, so a full stack beats slightly cheaper singles. Ties go to the larger stack. Neither makes you buy more than you asked for. If one is already gone, the next cheapest is offered instead, so check the price before you accept.
+3. Click **Buy**, then **Accept** for each auction. The game requires a click for every purchase. Stacks are chosen by price per unit, cheapest first, skipping any larger than what you still need. Ties go to the larger stack. If one is already gone, the next cheapest is offered instead, so check the price before you accept.
 
-Stacks can't be split, so you may get a few more than you asked for. Your own auctions are skipped. Purchases arrive by mail. Leaving the tab stops the buying.
+Stacks can't be split, so if only larger ones are left, the one with the lowest price is chosen and you get more than you asked for. Your own auctions are skipped. Purchases arrive by mail. Leaving the tab stops the buying.
 
 While another addon is searching the auction house, searching, refreshing and buying are greyed out; hover over a button to see why. Sell checks its price as soon as the other addon is done.
 
 ## Sell
 
-1. Drag an item from your bags into the slot.
+1. Right-click an item in your bags, or drag it into the slot.
 2. Set the number of items to sell (each **Maximum** button fills in the most your bags and the item allow), the stack size and the duration.
 3. Check the total and click **Create Auction**.
 

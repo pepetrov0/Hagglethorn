@@ -25,7 +25,7 @@ local function Cheaper(x, y)
 	local yn, yb = Unpack(y)
 	local l, r = xb * yn, yb * xn
 	if l ~= r then return l < r end
-	return xn < yn
+	return xn > yn -- fewer clicks
 end
 
 -- an item's stacks, cheapest per unit first; sorted only when something was added
@@ -45,33 +45,25 @@ local function UnitPrice(item)
 	return buyout / count
 end
 
-local CLICK_FEE = 1000 -- every auction takes a click to accept: count that as 10s when comparing
-
--- which stacks to buy for `want` units: the cheapest per unit with the fee included. A stack larger than
--- what is still missing is only taken when it is cheaper without the fee, or when nothing smaller is left
+-- which stacks to buy for `want` units: cheapest per unit first, skipping those larger than what is still
+-- missing. When only larger ones are left, the one with the lowest price
 function ns.Plan(item, want)
-	local stacks, picks, got, cost = Stacks(item), {}, 0, 0
-	local counts, units, scores, order, used = {}, {}, {}, {}, {}
-	for i, v in ipairs(stacks) do
+	local picks, got, cost = {}, 0, 0
+	local larger, price -- the lowest priced stack skipped
+	local function Take(v)
 		local count, buyout = Unpack(v)
-		counts[i], units[i], scores[i], order[i] = count, buyout / count, (buyout + CLICK_FEE) / count, i
+		picks[#picks + 1], got, cost = v, got + count, cost + buyout
 	end
-	table.sort(order, function(a, b)
-		if scores[a] ~= scores[b] then return scores[a] < scores[b] end
-		return counts[a] > counts[b]
-	end)
-	local cheap, best = 1, 1 -- positions in `stacks` and in `order`
-	while got < want do
-		while used[cheap] do cheap = cheap + 1 end
-		if not stacks[cheap] then break end
-		-- what is missing only shrinks, so a stack that does not fit now never will
-		while order[best] and (used[order[best]] or counts[order[best]] > want - got) do best = best + 1 end
-		local i = order[best]
-		if not i or counts[cheap] > want - got and units[cheap] < units[i] then i = cheap end
-		local count, buyout = Unpack(stacks[i])
-		used[i], picks[#picks + 1] = true, stacks[i]
-		got, cost = got + count, cost + buyout
+	for _, v in ipairs(Stacks(item)) do
+		if got >= want then break end
+		local count, buyout = Unpack(v)
+		if count <= want - got then
+			Take(v)
+		elseif not larger or buyout < price then
+			larger, price = v, buyout
+		end
 	end
+	if got < want and larger then Take(larger) end
 	return picks, got, cost
 end
 
@@ -267,22 +259,28 @@ local function Purchase(item, want)
 	end
 	j.onPage = function(_, shown, pages)
 		local me = UnitName("player")
+		found = nil -- the cheapest pick on this page
 		for row = 1, shown do
 			local name, _, count, _, _, _, _, _, buyout, _, _, owner = GetAuctionItemInfo("list", row)
 			if name == item.name and owner ~= me and ItemId(GetAuctionItemLink("list", row)) == item.id then
 				local v = Pack(count, buyout or 0)
-				for i, p in ipairs(picks) do
-					if v == p then
-						found, j.state = { index = row, pick = i }, "confirm"
-						local progress = ("%d of %d"):format(done + 1, done + #picks)
-						buy.strip:SetText("Buying " .. progress)
-						StaticPopup_Show("HAGGLETHORN_BUY",
-							("Buy %d x %s for %s?"):format(count, item.link or item.name, Money(buyout)),
-							"Auction " .. progress, j)
-						return
+				for i = 1, found and found.pick - 1 or #picks do
+					if v == picks[i] then
+						found = { index = row, pick = i }
+						break
 					end
 				end
 			end
+		end
+		if found then
+			j.state = "confirm"
+			local count, buyout = Unpack(picks[found.pick])
+			local progress = ("%d of %d"):format(done + 1, done + #picks)
+			buy.strip:SetText("Buying " .. progress)
+			StaticPopup_Show("HAGGLETHORN_BUY",
+				("Buy %d x %s for %s?"):format(count, item.link or item.name, Money(buyout)),
+				"Auction " .. progress, j)
+			return
 		end
 		if j.page + 1 < pages then return Ask(j, j.page + 1) end
 		for _, p in ipairs(picks) do Remove(item, p) end
@@ -1167,7 +1165,7 @@ local function CreateSell()
 			quantity:SetText("")
 			size:SetText("")
 			if job and job.panel == p then Stop() end
-			Status(p, "Drag an item into the slot.")
+			Status(p, "Right-click an item in your bags, or drag it into the slot.")
 		elseif not item or item.name ~= name or item.id ~= id then
 			local _, _, _, _, _, _, _, max = GetItemInfo(link or name)
 			item = { name = name, id = id, max = max or count, have = math.max(GetItemCount(link or name), count) }
@@ -1274,6 +1272,8 @@ local ART = "Interface\\AuctionFrame\\UI-AuctionFrame-"
 
 local function OnTab(self)
 	if job and self ~= job.panel.tab then Stop("Stopped.") end
+	-- while on, the game puts a right-clicked bag item in the sell slot instead of using it; Auctions sets its own
+	if self ~= AuctionFrameTab3 then SetAuctionsTabShowing(self == sell.tab) end
 	for _, p in ipairs({ buy, sell }) do
 		if p.tab == self then
 			for i, part in ipairs(PARTS) do
