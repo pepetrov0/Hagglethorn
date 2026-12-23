@@ -2,7 +2,7 @@
 ## Title: Hagglethorn
 ## Notes: Buy and Sell tabs in place of Browse and Bids: buy a quantity cheapest first, sell 1% under the cheapest.
 ## Author: Petar Petrov
-## Version: 0.1.1
+## Version: 0.1.2
 ## OptionalDeps: ElvUI
 
 Hagglethorn.lua

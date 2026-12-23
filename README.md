@@ -5,7 +5,7 @@
 *Buy a quantity cheapest first, sell 1% under the cheapest*
 
 ![WoW](https://img.shields.io/badge/WoW-3.3.5a-148eff?style=flat-square)
-![Version](https://img.shields.io/badge/version-0.1.1-6f42c1?style=flat-square)
+![Version](https://img.shields.io/badge/version-0.1.2-6f42c1?style=flat-square)
 
 [Installation](#installation) • [Buy](#buy) • [Sell](#sell) • [Development](#development)
 
