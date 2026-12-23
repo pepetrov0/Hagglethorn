@@ -152,10 +152,29 @@ local function Item(...)
 	for i, a in ipairs({ ... }) do stacks[i] = ns.Pack(a[1], a[2]) end
 	return { auctions = stacks, dirty = true }
 end
-local n, got, cost = ns.Plan(Item({ 20, 2000 }, { 1, 50 }), 2)
-assert(n == 2 and got == 21 and cost == 2050) -- cheapest per unit first, stacks whole
-n, got, cost = ns.Plan(Item({ 1000, 2000000000 }), 1)
+local picks, got, cost = ns.Plan(Item({ 20, 2000 }, { 1, 50 }), 2)
+assert(#picks == 2 and got == 21 and cost == 2050) -- cheapest per unit first, stacks whole
+picks, got, cost = ns.Plan(Item({ 1000, 2000000000 }), 1)
 assert(got == 1000 and cost == 2000000000) -- the largest stack and price survive packing
+-- each auction counts as 10s more: a full stack beats slightly cheaper singles, but not much cheaper ones
+picks, got, cost = ns.Plan(Item({ 1, 9800 }, { 1, 9800 }, { 20, 200000 }), 20)
+assert(#picks == 1 and got == 20 and cost == 200000) -- the fee is not part of the total
+picks = ns.Plan(Item({ 1, 8500 }, { 20, 200000 }), 20)
+assert(#picks == 2 and picks[1] == ns.Pack(1, 8500))
+picks = ns.Plan(Item({ 1, 29900000 }, { 5, 150000000 }), 5) -- 2990g against 3000g
+assert(picks[1] == ns.Pack(1, 29900000))
+-- a tie goes to the larger stack, with or without the fee
+picks = ns.Plan(Item({ 1, 1000 }, { 2, 3000 }), 2)
+assert(picks[1] == ns.Pack(2, 3000))
+picks = ns.Plan(Item({ 1, 1000 }, { 2, 2000 }), 2)
+assert(#picks == 1 and picks[1] == ns.Pack(2, 2000))
+-- and only while it fits in what is missing
+picks, got = ns.Plan(Item({ 1, 100 }, { 1, 100 }, { 20, 2000 }), 1)
+assert(#picks == 1 and got == 1)
+picks, got = ns.Plan(Item({ 1, 100 }, { 1, 100 }, { 20, 2000 }, { 20, 2000 }), 22)
+assert(#picks == 3 and got == 22)
+picks, got = ns.Plan(Item({ 1, 100 }, { 20, 2000 }), 50)
+assert(#picks == 2 and got == 21) -- not enough for sale: all of it
 local function Price(auctions, size, me)
 	local best, factor = ns.Undercut(auctions, me)
 	return ns.SellPrice(best, factor, size)

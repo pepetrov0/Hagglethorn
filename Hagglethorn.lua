@@ -45,15 +45,34 @@ local function UnitPrice(item)
 	return buyout / count
 end
 
--- how many of the cheapest stacks cover `want` units; stacks can't be split
+local CLICK_FEE = 1000 -- every auction takes a click to accept: count that as 10s when comparing
+
+-- which stacks to buy for `want` units: the cheapest per unit with the fee included. A stack larger than
+-- what is still missing is only taken when it is cheaper without the fee, or when nothing smaller is left
 function ns.Plan(item, want)
-	local stacks, n, got, cost = Stacks(item), 0, 0, 0
-	while got < want and stacks[n + 1] do
-		n = n + 1
-		local count, buyout = Unpack(stacks[n])
+	local stacks, picks, got, cost = Stacks(item), {}, 0, 0
+	local counts, units, scores, order, used = {}, {}, {}, {}, {}
+	for i, v in ipairs(stacks) do
+		local count, buyout = Unpack(v)
+		counts[i], units[i], scores[i], order[i] = count, buyout / count, (buyout + CLICK_FEE) / count, i
+	end
+	table.sort(order, function(a, b)
+		if scores[a] ~= scores[b] then return scores[a] < scores[b] end
+		return counts[a] > counts[b]
+	end)
+	local cheap, best = 1, 1 -- positions in `stacks` and in `order`
+	while got < want do
+		while used[cheap] do cheap = cheap + 1 end
+		if not stacks[cheap] then break end
+		-- what is missing only shrinks, so a stack that does not fit now never will
+		while order[best] and (used[order[best]] or counts[order[best]] > want - got) do best = best + 1 end
+		local i = order[best]
+		if not i or counts[cheap] > want - got and units[cheap] < units[i] then i = cheap end
+		local count, buyout = Unpack(stacks[i])
+		used[i], picks[#picks + 1] = true, stacks[i]
 		got, cost = got + count, cost + buyout
 	end
-	return n, got, cost
+	return picks, got, cost
 end
 
 -- cheapest unit price, and what to multiply it by: 1% under, or equal to it if that one is yours
@@ -230,15 +249,14 @@ StaticPopupDialogs.HAGGLETHORN_BUY = {
 	hideOnEscape = 1,
 }
 
--- buys the cheapest stacks that cover `want` units, one at a time
+-- buys the stacks planned for `want` units, one at a time
 local function Purchase(item, want)
 	local picks, units, spent, done = {}, 0, 0, 0
 	local j = { panel = buy, query = item.name, buying = true }
 	local unsure -- a bid was never answered
 	local found -- the auction being asked about: its row on the page and which pick it fills
 	local function Pick()
-		picks = {}
-		for i = 1, ns.Plan(item, want - units) do picks[i] = item.auctions[i] end
+		picks = ns.Plan(item, want - units)
 	end
 	-- a pick was gone: cover what is still missing with the next cheapest, which may be on an earlier page
 	local function Repick()
@@ -817,7 +835,7 @@ local function CreateBuy()
 	p.buyButton = Button(p, "HagglethornBuyButton", "Buy", 80, function()
 		quantity:ClearFocus()
 		local want = quantity:GetNumber()
-		if ns.Plan(selected, want) > 0 then Purchase(selected, want) end
+		if #ns.Plan(selected, want) > 0 then Purchase(selected, want) end
 	end)
 	p.buyButton:SetPoint("RIGHT", p.close, "LEFT")
 	p.refresh = Button(p, nil, REFRESH or "Refresh", 80, function() p:Reload() end)
