@@ -1,0 +1,1231 @@
+-- Hagglethorn: Buy and Sell tabs for the 3.3.5a auction house.
+local _, ns = ...
+
+local PAGE, ROW_HEIGHT = 50, 37
+local DURATIONS = { AUCTION_DURATION_ONE or "12 Hours", AUCTION_DURATION_TWO or "24 Hours", AUCTION_DURATION_THREE or "48 Hours" }
+
+local function Money(c) return GetCoinTextureString(c) end
+local function Log(msg) DEFAULT_CHAT_FRAME:AddMessage("|cffd9a441Hagglethorn|r " .. msg) end
+
+---------------------------------------------------------------- pricing
+
+-- cheapest per unit first, until `want` units are covered; stacks can't be split
+function ns.Plan(auctions, want, me)
+	local list = {}
+	for _, a in ipairs(auctions) do
+		if a.buyout > 0 and a.owner ~= me then list[#list + 1] = a end
+	end
+	table.sort(list, function(x, y)
+		local l, r = x.buyout * y.count, y.buyout * x.count
+		if l ~= r then return l < r end
+		return x.count < y.count
+	end)
+	local picks, got, cost = {}, 0, 0
+	for _, a in ipairs(list) do
+		if got >= want then break end
+		picks[#picks + 1] = a
+		got, cost = got + a.count, cost + a.buyout
+	end
+	return picks, got, cost
+end
+
+-- buyout for a stack: 1% under the cheapest unit price, or equal to it if that one is yours
+function ns.SellPrice(auctions, size, me)
+	local best, mine
+	for _, a in ipairs(auctions) do
+		if a.buyout > 0 then
+			local unit = a.buyout / a.count
+			if not best or unit < best then
+				best, mine = unit, a.owner == me
+			elseif unit == best and a.owner == me then
+				mine = true
+			end
+		end
+	end
+	if not best then return end
+	return math.max(1, math.floor(best * size * (mine and 1 or 0.99)))
+end
+
+---------------------------------------------------------------- auction queries
+
+local job -- the running search or purchase
+local driver = CreateFrame("Frame")
+driver:Hide()
+local buy, sell -- the two panels
+
+local function Status(panel, msg) panel.status:SetText(msg or "") end
+
+local function Refresh()
+	buy:Update()
+	sell:Update()
+end
+
+local function Stop(msg, complete)
+	local j = job
+	job = nil
+	driver:Hide()
+	if not j then return end
+	if j.buying then StaticPopup_Hide("HAGGLETHORN_BUY") end
+	if msg then Status(j.panel, msg) end
+	if j.done then j.done(complete) end
+	Refresh()
+end
+
+local function Ask(j, page)
+	j.page, j.state, j.time = page, "send", 0
+end
+
+local function Start(j)
+	if job and job.buying then return end
+	j.filter = j.filter or {}
+	job = j
+	Ask(j, 0)
+	driver:Show()
+	Refresh()
+end
+
+-- the current page, or nil while names are still on their way from the server
+local function ReadPage(patient)
+	local list = {}
+	for i = 1, GetNumAuctionItems("list") do
+		local name, texture, count, quality, usable, level, _, _, buyout, _, _, owner = GetAuctionItemInfo("list", i)
+		if patient and (not name or not owner) then return end
+		if name then
+			list[#list + 1] = {
+				index = i, name = name, texture = texture, count = count, quality = quality, level = level, usable = usable,
+				buyout = buyout or 0, owner = owner, link = GetAuctionItemLink("list", i),
+			}
+		end
+	end
+	return list
+end
+
+driver:SetScript("OnUpdate", function(_, elapsed)
+	local j = job
+	j.time = j.time + elapsed
+	if j.state == "send" then
+		if CanSendAuctionQuery() then
+			j.state, j.time, j.answered = "wait", 0, false
+			local q = j.filter
+			QueryAuctionItems(j.query, q.min, q.max, q.slot, q.class, q.subclass, j.page, q.usable, q.quality)
+		end
+	elseif j.state == "wait" and j.answered and CanSendAuctionQuery() then
+		local list = ReadPage(j.time < 3)
+		if list then
+			local _, total = GetNumAuctionItems("list")
+			j.onPage(j, list, math.ceil(total / PAGE))
+		end
+	elseif j.state ~= "confirm" and j.time > 15 then
+		Stop("The auction house did not answer.")
+	end
+end)
+
+-- reads every page of a query, handing each auction to `each`
+local function Scan(panel, query, each, done, filter)
+	Start({
+		panel = panel, query = query, done = done, filter = filter,
+		onPage = function(j, list, pages)
+			for _, a in ipairs(list) do each(a) end
+			if j.page + 1 < pages then
+				Status(panel, ("Searching... page %d of %d"):format(j.page + 2, pages))
+				Ask(j, j.page + 1)
+			else
+				Stop("", true)
+			end
+		end,
+	})
+	Status(panel, "Searching...")
+end
+
+local function Remove(auctions, a)
+	for i, b in ipairs(auctions) do
+		if b == a then return table.remove(auctions, i) end
+	end
+end
+
+-- the game only takes a bid straight from a click, so each auction gets its own confirmation
+StaticPopupDialogs.HAGGLETHORN_BUY = {
+	text = "%s\n%s",
+	button1 = ACCEPT,
+	button2 = CANCEL,
+	OnAccept = function(_, j) j.accept() end,
+	OnCancel = function() Stop("") end,
+	timeout = 0,
+	whileDead = 1,
+	hideOnEscape = 1,
+}
+
+-- buys exactly the picked stacks at the picked prices, one at a time
+local function Purchase(item, picks)
+	local total, units, spent, done = #picks, 0, 0, 0
+	local j = { panel = buy, query = item.name, buying = true }
+	local found -- the auction being asked about: its row on the page and which pick it fills
+	local function Next()
+		if done == total then return Stop("") end
+		Ask(j, j.page)
+	end
+	j.onPage = function(_, list, pages)
+		local me = UnitName("player")
+		for _, a in ipairs(list) do
+			for i, p in ipairs(picks) do
+				if a.name == item.name and a.count == p.count and a.buyout == p.buyout and a.owner ~= me then
+					found, j.state = { index = a.index, pick = i }, "confirm"
+					buy.strip:SetText(("Buying %d of %d"):format(done + 1, total))
+					StaticPopup_Show("HAGGLETHORN_BUY",
+						("Buy %d x %s for %s?"):format(a.count, item.link or item.name, Money(a.buyout)),
+						("Auction %d of %d"):format(done + 1, total), j)
+					return
+				end
+			end
+		end
+		if j.page + 1 < pages then return Ask(j, j.page + 1) end
+		for _, p in ipairs(picks) do Remove(item.auctions, p) end
+		Stop("")
+	end
+	j.accept = function()
+		if job ~= j or j.state ~= "confirm" then return end
+		local p = picks[found.pick]
+		-- the page may have changed while the question was open
+		local name, _, count, _, _, _, _, _, buyout = GetAuctionItemInfo("list", found.index)
+		if name ~= item.name or count ~= p.count or buyout ~= p.buyout then return Ask(j, j.page) end
+		table.remove(picks, found.pick)
+		j.bid, j.state, j.time = p, "bid", 0
+		PlaceAuctionBid("list", found.index, p.buyout)
+	end
+	j.result = function(bought)
+		local p = j.bid
+		j.bid = nil
+		Remove(item.auctions, p)
+		if bought then units, spent = units + p.count, spent + p.buyout end
+		done = done + 1
+		buy:Update()
+		Next()
+	end
+	j.done = function()
+		if units > 0 then
+			Log(("Bought %d x %s for %s."):format(units, item.link or item.name, Money(spent)))
+		else
+			Log("Nothing bought.")
+		end
+	end
+	Start(j)
+	buy.strip:SetText("Buying...")
+end
+
+---------------------------------------------------------------- widgets
+-- anchors and sizes below are Blizzard_AuctionUI.xml's, so the tabs line up with the game's own
+
+local function Label(parent, font, str, ...)
+	local fs = parent:CreateFontString(nil, "ARTWORK", font)
+	fs:SetPoint(...)
+	fs:SetText(str)
+	return fs
+end
+
+-- Template2 has separate end caps, so wide buttons stay crisp
+local function Button(parent, name, label, width, onClick, template)
+	local b = CreateFrame("Button", name, parent, template or "UIPanelButtonTemplate")
+	b:SetWidth(width)
+	b:SetHeight(22)
+	b:SetText(label)
+	b:SetScript("OnClick", onClick)
+	return b
+end
+
+local function EditBox(parent, name, width, height, numeric, letters)
+	local e = CreateFrame("EditBox", name, parent, "InputBoxTemplate")
+	e:SetWidth(width)
+	e:SetHeight(height)
+	e:SetAutoFocus(false)
+	if numeric then e:SetNumeric(true) end
+	e:SetMaxLetters(letters)
+	e:SetScript("OnEnterPressed", e.ClearFocus)
+	return e
+end
+
+local function MoneyFrame(parent, name)
+	local f = CreateFrame("Frame", name, parent, "SmallMoneyFrameTemplate")
+	MoneyFrame_SetType(f, "AUCTION")
+	return f
+end
+
+local function HideTooltip() GameTooltip:Hide() end
+
+local function ScrollFrame(parent, name, width, height, side, x, y)
+	local scroll = CreateFrame("ScrollFrame", name, parent, "FauxScrollFrameTemplate")
+	scroll:SetWidth(width)
+	scroll:SetHeight(height)
+	scroll:SetPoint("TOPRIGHT", parent, side, x, y)
+	local function Track(from, to, size, point, relative, dy)
+		local t = scroll:CreateTexture(nil, "ARTWORK")
+		t:SetTexture("Interface\\PaperDollInfoFrame\\UI-Character-ScrollBar")
+		t:SetTexCoord(from, to, 0, size / 256)
+		t:SetWidth(31)
+		t:SetHeight(size)
+		t:SetPoint(point, scroll, relative, -2, dy)
+	end
+	Track(0, 0.484375, 256, "TOPLEFT", "TOPRIGHT", 5)
+	Track(0.515625, 1, 106, "BOTTOMLEFT", "BOTTOMRIGHT", -2)
+	return scroll
+end
+
+local function ItemButton(row)
+	local item = CreateFrame("Button", nil, row)
+	item:SetWidth(32)
+	item:SetHeight(32)
+	item:SetPoint("TOPLEFT")
+	row.icon = item:CreateTexture(nil, "BORDER")
+	row.icon:SetAllPoints()
+	row.count = item:CreateFontString(nil, "OVERLAY", "NumberFontNormal")
+	row.count:SetPoint("BOTTOMRIGHT", -5, 2)
+	local border = item:CreateTexture(nil, "ARTWORK")
+	border:SetTexture("Interface\\Buttons\\UI-Quickslot2")
+	border:SetWidth(60)
+	border:SetHeight(60)
+	border:SetPoint("CENTER")
+	row.art[#row.art + 1] = border -- ElvUI draws its own
+	item:SetPushedTexture("Interface\\Buttons\\UI-Quickslot-Depress")
+	item:SetHighlightTexture("Interface\\Buttons\\ButtonHilight-Square", "ADD")
+	return item
+end
+
+-- column headers, item rows and a scroll bar, as Blizzard's Browse and Auctions lists
+local function List(panel, name, layout, fill, onClick)
+	local count, widths, last = layout.rows, layout.widths, nil
+	for i, width in ipairs(widths) do
+		local h = CreateFrame("Button", name .. "Header" .. i, panel, "AuctionSortButtonTemplate")
+		h:SetWidth(width)
+		h:SetHeight(19)
+		if last then
+			h:SetPoint("LEFT", last, "RIGHT", -2, 0)
+		else
+			h:SetPoint("TOPLEFT", layout.headerX or layout.x, layout.headerY)
+		end
+		h:SetText(layout.titles[i])
+		_G[h:GetName() .. "Arrow"]:Hide()
+		panel.headers[i], last = h, h
+	end
+
+	local scroll = ScrollFrame(panel, name .. "Scroll", layout.scrollWidth, layout.scrollHeight, "TOPRIGHT", layout.scrollX, layout.scrollY)
+	panel.scroll = scroll
+
+	-- click a header to sort by it, again to reverse
+	local column, reversed = layout.sort, false
+	function panel.Sort()
+		local value, keys = layout.keys[column], {}
+		for _, entry in ipairs(panel.data) do keys[entry] = value(entry) end
+		table.sort(panel.data, function(x, y)
+			local a, b = keys[x], keys[y]
+			if a == b then return x.name < y.name end
+			if reversed then return a > b end
+			return a < b
+		end)
+		for i, h in ipairs(panel.headers) do
+			local arrow = _G[h:GetName() .. "Arrow"]
+			if i == column then
+				arrow:SetTexCoord(0, 0.5625, reversed and 1 or 0, reversed and 0 or 1)
+				arrow:Show()
+			else
+				arrow:Hide()
+			end
+		end
+	end
+
+	local rows = {}
+	local function Update()
+		local data = panel.data
+		-- rows and the last column shrink to make room for the scroll bar
+		local long = #data > count
+		last:SetWidth(long and layout.narrow or widths[#widths])
+		FauxScrollFrame_Update(scroll, #data, count, ROW_HEIGHT)
+		local offset = FauxScrollFrame_GetOffset(scroll)
+		for i, row in ipairs(rows) do
+			local entry = data[i + offset]
+			row.entry = entry
+			if entry then
+				row:SetWidth(layout.row[long and 2 or 1])
+				row.hover:SetWidth(layout.hover[long and 2 or 1])
+				fill(row, entry)
+				row:Show()
+			else
+				row:Hide()
+			end
+		end
+	end
+	scroll:SetScript("OnVerticalScroll", function(self, offset)
+		FauxScrollFrame_OnVerticalScroll(self, offset, ROW_HEIGHT, Update)
+	end)
+
+	for i = 1, count do
+		local row = CreateFrame("Button", nil, panel)
+		row:SetHeight(ROW_HEIGHT)
+		row:SetPoint("TOPLEFT", layout.x, layout.rowY - (i - 1) * ROW_HEIGHT)
+
+		local function Frame(from, to)
+			local t = row:CreateTexture(nil, "BACKGROUND")
+			t:SetTexture("Interface\\AuctionFrame\\UI-AuctionItemNameFrame")
+			t:SetTexCoord(from, to, 0, 1)
+			t:SetWidth(10)
+			t:SetHeight(32)
+			return t
+		end
+		local first, final, middle = Frame(0, 0.078125), Frame(0.75, 0.828125), Frame(0.078125, 0.75)
+		first:SetPoint("LEFT", 34, 2)
+		final:SetPoint("RIGHT", 0, 2)
+		middle:SetPoint("LEFT", first, "RIGHT")
+		middle:SetPoint("RIGHT", final, "LEFT")
+		row.art = { first, middle, final }
+
+		row.hover = row:CreateTexture(nil, "HIGHLIGHT")
+		row.hover:SetTexture("Interface\\HelpFrame\\HelpFrameButton-Highlight")
+		row.hover:SetTexCoord(0, 1, 0, 0.578125)
+		row.hover:SetBlendMode("ADD")
+		row.hover:SetHeight(32)
+		row.hover:SetPoint("TOPLEFT", 33, 0)
+		row:SetHighlightTexture(row.hover)
+
+		local item = ItemButton(row)
+		row.name = Label(row, "GameFontNormal", "", "TOPLEFT", 43, 0)
+		row.name:SetWidth(layout.nameWidth)
+		row.name:SetHeight(layout.cellHeight)
+		row.name:SetJustifyH("LEFT")
+		row.cells = {}
+		for c, cell in ipairs(layout.cells) do
+			local fs = Label(row, "GameFontHighlightSmall", "", "TOPLEFT", cell[1], 0)
+			fs:SetWidth(cell[2])
+			fs:SetHeight(layout.cellHeight)
+			row.cells[c] = fs
+		end
+		row.money = MoneyFrame(row, name .. "Row" .. i .. "Money")
+		row.money:SetPoint("RIGHT", row, "RIGHT", 10, 3)
+
+		local function Click()
+			if IsModifiedClick() then
+				HandleModifiedItemClick(row.entry.link)
+			elseif onClick then
+				onClick(row.entry)
+			end
+		end
+		row:SetScript("OnClick", Click)
+		item:SetScript("OnClick", Click)
+		item:SetScript("OnEnter", function(self)
+			row:LockHighlight()
+			GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+			GameTooltip:SetHyperlink(row.entry.link)
+			GameTooltip:Show()
+		end)
+		item:SetScript("OnLeave", function()
+			if not row.selected then row:UnlockHighlight() end
+			HideTooltip()
+		end)
+		rows[i] = row
+	end
+	for i, h in ipairs(panel.headers) do
+		h:SetScript("OnClick", function()
+			if column == i then
+				reversed = not reversed
+			else
+				-- as on Browse, levels start from the highest
+				column, reversed = i, i == layout.highFirst
+			end
+			panel.Sort()
+			Update()
+		end)
+	end
+	panel.Sort()
+	panel.rows = rows
+	return Update
+end
+
+local function FillRow(row, entry, unit)
+	row.icon:SetTexture(entry.texture)
+	row.name:SetText(entry.name)
+	local c = ITEM_QUALITY_COLORS[entry.quality or 1]
+	row.name:SetTextColor(c.r, c.g, c.b)
+	if unit then
+		MoneyFrame_Update(row.money:GetName(), math.floor(unit + 0.5))
+		row.money:Show()
+	else
+		row.money:Hide()
+	end
+end
+
+local PARTS = { "TopLeft", "Top", "TopRight", "BotLeft", "Bot", "BotRight" }
+
+local function Panel(title, art)
+	local p = CreateFrame("Frame", nil, AuctionFrame)
+	p:SetWidth(758)
+	p:SetHeight(447)
+	p:SetPoint("TOPLEFT")
+	p:Hide()
+	p.data, p.headers, p.art = {}, {}, art
+	p.title = Label(p, "GameFontNormal", title, "TOP", 0, -18)
+	p.close = Button(p, nil, CLOSE, 80, function() HideUIPanel(AuctionFrame) end)
+	p.close:SetPoint("BOTTOMRIGHT", 66, 14)
+	return p
+end
+
+---------------------------------------------------------------- Buy
+
+-- the Browse tab's category list: class, then subclass, then slot
+local function Categories(p)
+	local COUNT = 15
+	local classes = { GetAuctionItemClasses() }
+	local class, subclass, slot
+	local buttons = {}
+	local scroll = ScrollFrame(p, "HagglethornFilterScroll", 160, 305, "TOPLEFT", 158, -105)
+
+	local function Lines()
+		local lines = {}
+		for i, name in ipairs(classes) do
+			lines[#lines + 1] = { "class", name, i }
+			if i == class then
+				for j, sub in ipairs({ GetAuctionItemSubClasses(i) }) do
+					lines[#lines + 1] = { "subclass", sub, j }
+					if j == subclass then
+						local types = { GetAuctionInvTypes(i, j) } -- token, shown, token, shown...
+						for t = 1, #types, 2 do
+							if types[t + 1] then
+								lines[#lines + 1] = { "invtype", _G[types[t]], (t + 1) / 2, t + 1 == #types }
+							end
+						end
+					end
+				end
+			end
+		end
+		return lines
+	end
+
+	local function Update()
+		local lines = Lines()
+		FauxScrollFrame_Update(scroll, #lines, COUNT, 20)
+		local offset = FauxScrollFrame_GetOffset(scroll)
+		for i, b in ipairs(buttons) do
+			local line = lines[i + offset]
+			b.line = line
+			if line then
+				b:SetWidth(#lines > COUNT and 136 or 156)
+				FilterButton_SetType(b, line[1], line[2], line[4])
+				local picked = (line[1] == "class" and line[3] == class) or (line[1] == "subclass" and line[3] == subclass)
+					or (line[1] == "invtype" and line[3] == slot)
+				if picked then b:LockHighlight() else b:UnlockHighlight() end
+				b:Show()
+			else
+				b:Hide()
+			end
+		end
+	end
+	scroll:SetScript("OnVerticalScroll", function(self, offset)
+		FauxScrollFrame_OnVerticalScroll(self, offset, 20, Update)
+	end)
+
+	for i = 1, COUNT do
+		local b = CreateFrame("Button", "HagglethornFilter" .. i, p, "AuctionClassButtonTemplate")
+		if i == 1 then
+			b:SetPoint("TOPLEFT", 23, -105)
+		else
+			b:SetPoint("TOPLEFT", buttons[i - 1], "BOTTOMLEFT")
+		end
+		b:SetScript("OnClick", function(self)
+			local kind, index = self.line[1], self.line[3]
+			if kind == "class" then
+				class, subclass, slot = class ~= index and index or nil, nil, nil
+			elseif kind == "subclass" then
+				subclass, slot = subclass ~= index and index or nil, nil
+			else
+				slot = index
+			end
+			PlaySound("igMainMenuOptionCheckBoxOn")
+			Update()
+		end)
+		buttons[i] = b
+	end
+	Update()
+
+	return function() return class, subclass, slot end, function()
+		class, subclass, slot = nil, nil, nil
+		Update()
+	end
+end
+
+local function Check(parent, name, label)
+	local c = CreateFrame("CheckButton", name, parent, "UICheckButtonTemplate")
+	c:SetWidth(24)
+	c:SetHeight(24)
+	_G[name .. "Text"]:SetFontObject(GameFontHighlightSmall)
+	_G[name .. "Text"]:SetText(label)
+	return c
+end
+
+local function CreateBuy()
+	local p = Panel("Buy Auctions", { "Browse-TopLeft", "Browse-Top", "Browse-TopRight", "Browse-BotLeft", "Auction-Bot", "Bid-BotRight" })
+	local selected, term, filter
+	local quality -- nil = all
+	p.areas = { { 19, -581, -104 }, { 185, 45, -104 } }
+
+	local nameText = Label(p, "GameFontHighlightSmall", NAME, "TOPLEFT", 80, -41)
+	local search = EditBox(p, "HagglethornSearch", 140, 16, false, 63)
+	search:SetPoint("TOPLEFT", nameText, "BOTTOMLEFT", 3, -2)
+	local levelText = Label(p, "GameFontHighlightSmall", LEVEL_RANGE, "BOTTOMLEFT", p, "TOPLEFT", 230, -47)
+	local minLevel = EditBox(p, "HagglethornMinLevel", 25, 16, true, 2)
+	minLevel:SetPoint("TOPLEFT", levelText, "BOTTOMLEFT", 3, -6)
+	Label(p, "GameFontHighlightSmall", "-", "LEFT", minLevel, "RIGHT", 0, 1)
+	local maxLevel = EditBox(p, "HagglethornMaxLevel", 25, 16, true, 2)
+	maxLevel:SetPoint("LEFT", minLevel, "RIGHT", 12, 0)
+
+	local drop = CreateFrame("Frame", "HagglethornRarity", p, "UIDropDownMenuTemplate")
+	drop:SetPoint("TOPLEFT", levelText, "BOTTOMRIGHT", -5, -1)
+	Label(drop, "GameFontHighlightSmall", RARITY, "BOTTOMLEFT", drop, "TOPLEFT", 20, 0)
+	local function Rarity(value)
+		quality = value
+		UIDropDownMenu_SetText(drop, value and _G["ITEM_QUALITY" .. value .. "_DESC"] or ALL)
+	end
+	UIDropDownMenu_Initialize(drop, function()
+		for value = -1, #ITEM_QUALITY_COLORS - 2 do
+			local entry = UIDropDownMenu_CreateInfo()
+			entry.text = value < 0 and ALL or _G["ITEM_QUALITY" .. value .. "_DESC"]
+			entry.checked = (quality or -1) == value
+			entry.func = function() Rarity(value >= 0 and value or nil) end
+			UIDropDownMenu_AddButton(entry)
+		end
+	end)
+	Rarity(nil)
+
+	local usable = Check(p, "HagglethornUsable", USABLE_ITEMS)
+	usable:SetPoint("LEFT", "HagglethornRarityButton", "RIGHT", 10, 13)
+	-- the same setting as the Browse tab's box
+	local dress = Check(p, "HagglethornDressUp", DISPLAY_ON_CHARACTER)
+	dress:SetPoint("TOPLEFT", usable, "BOTTOMLEFT", 0, 2)
+	dress:SetScript("OnShow", function(self) self:SetChecked(GetCVarBool("auctionDisplayOnCharacter")) end)
+	dress:SetScript("OnClick", function(self)
+		SetCVar("auctionDisplayOnCharacter", self:GetChecked() and "1" or "0")
+		if ShowOnPlayerCheckButton then ShowOnPlayerCheckButton:SetChecked(self:GetChecked()) end
+	end)
+
+	local category, clearCategory = Categories(p)
+
+	p.status = Label(p, "GameFontNormal", BROWSE_SEARCH_TEXT, "TOP", 115, -120)
+
+	local quantity = EditBox(p, "HagglethornQuantity", 70, 20, true, 5)
+	quantity:SetPoint("TOPLEFT", p, "BOTTOMLEFT", 316, 36)
+	Label(p, "GameFontHighlightSmall", "Quantity", "RIGHT", quantity, "LEFT", -10, 0)
+	p.strip = Label(p, "GameFontHighlightSmall", "", "LEFT", quantity, "RIGHT", 12, 0)
+
+	local function Search(keep)
+		if job and job.buying then return end
+		local text = strtrim(search:GetText())
+		search:ClearFocus()
+		if not keep then
+			local class, subclass, slot = category()
+			filter = {
+				min = tonumber(minLevel:GetText()), max = tonumber(maxLevel:GetText()),
+				class = class, subclass = subclass, slot = slot, quality = quality,
+				usable = usable:GetChecked() and 1 or nil,
+			}
+			-- an empty search would page through the whole auction house
+			if text == "" and not class then
+				p.data, selected = {}, nil
+				p:Update()
+				return Status(p, "Type a name or pick a category.")
+			end
+			term = text
+		end
+		selected = nil
+		local items, byName = {}, {}
+		p.data = items
+		FauxScrollFrame_SetOffset(p.scroll, 0)
+		p.scroll:SetVerticalScroll(0)
+		Scan(p, term, function(a)
+			local item = byName[a.name]
+			if not item then
+				item = { name = a.name, link = a.link, texture = a.texture, quality = a.quality, level = a.level,
+					usable = a.usable, auctions = {} }
+				byName[a.name] = item
+				items[#items + 1] = item
+			end
+			item.auctions[#item.auctions + 1] = a
+		end, function()
+			p.Sort()
+			if #items == 0 then Status(p, BROWSE_NO_RESULTS) end
+			-- an exact match needs no click
+			for _, item in ipairs(items) do
+				if item.name == keep or item.name:lower() == term:lower() then selected = item end
+			end
+			if selected and quantity:GetNumber() == 0 then quantity:SetNumber(1) end
+		end, filter)
+	end
+	for _, box in ipairs({ search, minLevel, maxLevel }) do
+		box:SetScript("OnEnterPressed", function() Search() end)
+	end
+	p.searchBox = search
+	p.searchButton = Button(p, "HagglethornSearchButton", SEARCH, 80, function() Search() end)
+	p.searchButton:SetPoint("TOPRIGHT", 25, -39)
+	local reset = Button(p, nil, RESET, 80, function()
+		search:SetText("")
+		minLevel:SetText("")
+		maxLevel:SetText("")
+		usable:SetChecked(nil)
+		Rarity(nil)
+		clearCategory()
+	end)
+	reset:SetPoint("TOPLEFT", 78, -75)
+	reset:SetScript("OnUpdate", function(self)
+		if search:GetText() == "" and minLevel:GetText() == "" and maxLevel:GetText() == "" and not usable:GetChecked()
+			and not quality and not category() then
+			self:Disable()
+		else
+			self:Enable()
+		end
+	end)
+
+	local function Plan()
+		return ns.Plan(selected.auctions, quantity:GetNumber(), UnitName("player"))
+	end
+
+	p.buyButton = Button(p, "HagglethornBuyButton", "Buy", 80, function()
+		quantity:ClearFocus()
+		local picks, got = Plan()
+		if got > 0 then Purchase(selected, picks) end
+	end)
+	p.buyButton:SetPoint("RIGHT", p.close, "LEFT")
+	p.refresh = Button(p, nil, REFRESH or "Refresh", 80, function() p:Reload() end)
+	p.refresh:SetPoint("RIGHT", p.buyButton, "LEFT")
+
+	local function UpdateForm()
+		local total, can = "", false
+		local want = quantity:GetNumber()
+		if selected and want > 0 then
+			local _, got, cost = Plan()
+			if got == 0 then
+				total = "|cffff2020None for sale.|r"
+			else
+				can = cost <= GetMoney()
+				total = ("%s%s|r (%d)"):format(can and "Total: " or "|cffff2020Total: ", Money(cost), got)
+				if got < want then total = total .. " |cffff2020all|r" end
+			end
+		end
+		if not (job and job.buying) then p.strip:SetText(total) end
+		if can and not job then p.buyButton:Enable() else p.buyButton:Disable() end
+	end
+	quantity:SetScript("OnTextChanged", UpdateForm)
+
+	local update = List(p, "HagglethornBuy", {
+		x = 195, headerX = 186, headerY = -82, rowY = -110, rows = 8,
+		widths = { 214, 57, 91, 76, 207 }, narrow = 184,
+		titles = { RARITY, LEVEL_ABBR, "Available", "Auctions", "Unit Price" },
+		scrollWidth = 465, scrollHeight = 306, scrollX = 39, scrollY = -105,
+		row = { 625, 600 }, hover = { 589, 562 },
+		sort = 1, highFirst = 2,
+		keys = {
+			function(item) return item.quality or 1 end,
+			function(item) return item.level or 0 end,
+			function(item) return select(2, ns.Plan(item.auctions, math.huge, UnitName("player"))) end,
+			function(item) return #ns.Plan(item.auctions, math.huge, UnitName("player")) end,
+			function(item)
+				local a = ns.Plan(item.auctions, 1, UnitName("player"))[1]
+				return a and a.buyout / a.count or math.huge
+			end,
+		},
+		nameWidth = 167, cellHeight = 32, cells = { { 205, 52 }, { 267, 65 }, { 345, 78 } },
+	}, function(row, item)
+		local picks, available = ns.Plan(item.auctions, math.huge, UnitName("player"))
+		local cheapest = picks[1]
+		row.selected = item == selected
+		FillRow(row, item, cheapest and cheapest.buyout / cheapest.count)
+		local level = item.level or ""
+		if item.level and item.level > UnitLevel("player") then level = RED_FONT_COLOR_CODE .. level .. FONT_COLOR_CODE_CLOSE end
+		row.cells[1]:SetText(level)
+		row.cells[2]:SetText(available)
+		row.cells[3]:SetText(#picks)
+		if item.usable then row.icon:SetVertexColor(1, 1, 1) else row.icon:SetVertexColor(1, 0.1, 0.1) end
+		if row.selected then row:LockHighlight() else row:UnlockHighlight() end
+	end, function(item)
+		if GetCVarBool("auctionDisplayOnCharacter") then DressUpItemLink(item.link) end
+		if job and job.buying then return end
+		selected = item
+		if quantity:GetNumber() == 0 then quantity:SetNumber(1) end
+		p:Update()
+	end)
+
+	function p:Reload()
+		Search(selected and selected.name or "")
+	end
+
+	function p:Update()
+		update()
+		UpdateForm()
+		if #p.data > 0 and not job then Status(p) end
+		if term and not job then p.refresh:Enable() else p.refresh:Disable() end
+		if job and job.buying then p.searchButton:Disable() else p.searchButton:Enable() end
+	end
+
+	p.editBoxes = { search, minLevel, maxLevel, quantity }
+	p.buttons = { p.searchButton, reset, p.buyButton, p.refresh, p.close }
+	p.dropdown = drop
+	p.checks = { usable, dress }
+	return p
+end
+
+---------------------------------------------------------------- Sell
+
+local function CreateSell()
+	local p = Panel("Sell Items", { "Auction-TopLeft", "Auction-Top", "Auction-TopRight", "Auction-BotLeft", "Auction-Bot", "Auction-BotRight" })
+	p.areas = { { 19, -546, -72 }, { 215, 45, -72 } }
+	local item -- what sits in the game's sell slot
+	local post -- set while an incomplete stack waits for the full ones to be listed
+	local duration = 3
+
+	Label(p, "GameFontHighlightSmall", CREATE_AUCTION, "TOP", p, "TOPLEFT", 121, -55)
+	Label(p, "GameFontNormalSmall", AUCTION_ITEM, "TOPLEFT", 25, -80)
+
+	local slot = CreateFrame("Button", nil, p)
+	slot:SetWidth(37)
+	slot:SetHeight(37)
+	slot:SetPoint("TOPLEFT", 30, -94)
+	local back = slot:CreateTexture(nil, "BACKGROUND")
+	back:SetTexture("Interface\\AuctionFrame\\UI-AuctionFrame-ItemSlot")
+	back:SetTexCoord(0.15625, 0.83203125, 0.171875, 0.796875)
+	back:SetWidth(173)
+	back:SetHeight(40)
+	back:SetPoint("TOPLEFT", -2, 2)
+	slot.icon = slot:CreateTexture(nil, "ARTWORK")
+	slot.icon:SetAllPoints()
+	slot:SetHighlightTexture("Interface\\Buttons\\ButtonHilight-Square", "ADD")
+	local slotName = Label(slot, "GameFontNormal", "", "TOPLEFT", slot, "TOPRIGHT", 5, 0)
+	slotName:SetWidth(124)
+	slotName:SetHeight(30)
+	local function Drop()
+		if not (post or job and job.buying) then ClickAuctionSellItemButton() end
+		ClearCursor()
+	end
+	slot:RegisterForDrag("LeftButton")
+	slot:SetScript("OnClick", Drop)
+	slot:SetScript("OnDragStart", Drop)
+	slot:SetScript("OnReceiveDrag", Drop)
+	slot:SetScript("OnEnter", function(self)
+		GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+		if GetAuctionSellItemInfo() then
+			GameTooltip:SetAuctionSellItem()
+		else
+			GameTooltip:SetText(AUCTION_ITEM_TEXT, 1, 1, 1)
+		end
+	end)
+	slot:SetScript("OnLeave", HideTooltip)
+	local function SetSlot(texture, name, quality)
+		slot.icon:SetTexture(texture)
+		slotName:SetText(name or "")
+		local c = ITEM_QUALITY_COLORS[quality or 1]
+		slotName:SetTextColor(c.r, c.g, c.b)
+	end
+
+	local quantity = EditBox(p, "HagglethornSellQuantity", 50, 20, true, 5)
+	quantity:SetPoint("TOPLEFT", 33, -147)
+	Label(quantity, "GameFontNormalSmall", "Number of Items", "BOTTOMLEFT", quantity, "TOPLEFT", -8, 3)
+	local size = EditBox(p, "HagglethornStackSize", 50, 20, true, 4)
+	size:SetPoint("TOPLEFT", quantity, "BOTTOMLEFT", 0, -15)
+	Label(size, "GameFontNormalSmall", "Stack Size", "BOTTOMLEFT", size, "TOPLEFT", -8, 3)
+
+	-- the Auctions tab's "Maximum" buttons
+	local function MaxButton(name, box, value)
+		local m = CreateFrame("Button", name, box, "UIPanelButtonTemplate2")
+		m:SetWidth(100)
+		m:SetHeight(21)
+		m:SetPoint("LEFT", box, "RIGHT", 5, 1)
+		m:SetText(MAXIMUM)
+		m:SetScript("OnClick", function() box:SetNumber(value()) end)
+		-- greyed out once the box already holds it
+		function m:Refresh()
+			if not post and box:GetNumber() ~= value() then self:Enable() else self:Disable() end
+		end
+		return m
+	end
+	local maxItems = MaxButton("HagglethornMaxItems", quantity, function() return item.have end)
+	local maxStack = MaxButton("HagglethornMaxStack", size, function() return math.min(item.have, item.max) end)
+
+	local slotCount = Label(slot, "NumberFontNormal", "", "BOTTOMRIGHT", -5, 2)
+
+	local info = Label(p, "GameFontHighlightSmall", "", "TOPLEFT", 25, -224)
+	info:SetWidth(180)
+	info:SetJustifyH("LEFT")
+	info:SetSpacing(4)
+	local totalText = Label(p, "GameFontHighlightSmall", "Total:", "TOPLEFT", info, "BOTTOMLEFT", 0, -6)
+	local totalMoney = MoneyFrame(p, "HagglethornTotal")
+	totalMoney:SetPoint("LEFT", totalText, "RIGHT", 5, 0)
+
+	local drop = CreateFrame("Frame", "HagglethornDuration", p, "UIDropDownMenuTemplate")
+	drop:SetPoint("BOTTOMRIGHT", p, "BOTTOMLEFT", 217, 89)
+	Label(drop, "GameFontNormalSmall", "Duration", "LEFT", drop, "RIGHT", -192, 3)
+
+	local depositText = Label(p, "GameFontNormal", DEPOSIT_COLON or "Deposit:", "LEFT", p, "BOTTOMLEFT", 25, 75)
+	local deposit = MoneyFrame(p, "HagglethornDeposit")
+	deposit:SetPoint("LEFT", depositText, "RIGHT", 5, -1)
+
+	-- full stacks, then what is left over as one smaller stack
+	local function Split()
+		local n, q = size:GetNumber(), quantity:GetNumber()
+		if n < 1 or q < 1 or n > item.max or q > item.have then return end
+		return math.floor(q / n), n, q % n
+	end
+	local function Price(count)
+		return item.scanned and ns.SellPrice(p.data, count, UnitName("player"))
+	end
+
+	p.create = Button(p, "HagglethornCreateButton", CREATE_AUCTION, 191, function()
+		local full, n, rest = Split()
+		if full == 0 then
+			local each = Price(rest)
+			StartAuction(each, each, duration, rest, 1)
+			return
+		end
+		if rest > 0 then
+			post = { name = item.name, batch = full, count = rest, price = Price(rest), duration = duration, time = 0 }
+			p.poster:Show()
+		end
+		local each = Price(n)
+		StartAuction(each, each, duration, n, full)
+		p:Update()
+	end, "UIPanelButtonTemplate2")
+	p.create:SetHeight(20)
+	p.create:SetPoint("BOTTOMLEFT", 18, 39)
+	p.refresh = Button(p, "HagglethornSellRefresh", REFRESH or "Refresh", 126, function() p:Reload() end, "UIPanelButtonTemplate2")
+	p.refresh:SetPoint("RIGHT", p.close, "LEFT", 2, 0)
+	p.status = Label(p, "GameFontHighlightSmall", "", "BOTTOMLEFT", 225, 20)
+
+	local function UpdateForm()
+		local text, fee, total, can = "", 0, 0, false
+		if item then
+			local full, n, rest = Split()
+			text = ("You have: %d"):format(item.have)
+			if size:GetNumber() > item.max then
+				text = text .. ("\n|cffff2020Stacks hold %d.|r"):format(item.max)
+			elseif quantity:GetNumber() > item.have then
+				text = text .. "\n|cffff2020Not that many.|r"
+			elseif full then
+				if full > 0 then
+					text = text .. ("\n%d x stack of %d"):format(full, n)
+					fee = CalculateAuctionDeposit(duration, n, full)
+					total = full * (Price(n) or 0)
+				end
+				if rest > 0 then
+					text = text .. ("\n1 x stack of %d"):format(rest)
+					fee = fee + CalculateAuctionDeposit(duration, rest, 1)
+					total = total + (Price(rest) or 0)
+				end
+				if total > 0 then
+					can = fee <= GetMoney()
+				end
+			end
+		end
+		info:SetText(text)
+		if item and item.have > 1 then
+			quantity:Show()
+			size:Show()
+			maxItems:Refresh()
+			maxStack:Refresh()
+			slotCount:SetText(item.have)
+		else
+			quantity:Hide()
+			size:Hide()
+			slotCount:SetText("")
+		end
+		MoneyFrame_Update("HagglethornTotal", total)
+		if total > 0 then
+			totalText:Show()
+			totalMoney:Show()
+		else
+			totalText:Hide()
+			totalMoney:Hide()
+		end
+		MoneyFrame_Update("HagglethornDeposit", fee)
+		if can and not job and not post then p.create:Enable() else p.create:Disable() end
+	end
+	quantity:SetScript("OnTextChanged", UpdateForm)
+	size:SetScript("OnTextChanged", UpdateForm)
+
+	UIDropDownMenu_Initialize(drop, function()
+		for i, label in ipairs(DURATIONS) do
+			local entry = UIDropDownMenu_CreateInfo()
+			entry.text, entry.checked = label, i == duration
+			entry.func = function()
+				duration = i
+				UIDropDownMenu_SetText(drop, label)
+				UpdateForm()
+			end
+			UIDropDownMenu_AddButton(entry)
+		end
+	end)
+	UIDropDownMenu_SetWidth(drop, 80)
+	UIDropDownMenu_SetText(drop, DURATIONS[duration])
+
+	local update = List(p, "HagglethornSell", {
+		x = 219, headerY = -51, rowY = -76, rows = 9,
+		widths = { 283, 108, 213 }, narrow = 193,
+		titles = { "Stack", "Seller", "Unit Price" },
+		scrollWidth = 435, scrollHeight = 339, scrollX = 40, scrollY = -72,
+		row = { 599, 576 }, hover = { 565, 543 },
+		sort = 3,
+		keys = {
+			function(a) return a.count end,
+			function(a) return a.owner or "" end,
+			function(a) return a.buyout > 0 and a.buyout / a.count or math.huge end,
+		},
+		nameWidth = 230, cellHeight = 28, cells = { { 279, 104 } },
+	}, function(row, a)
+		FillRow(row, a, a.buyout > 0 and a.buyout / a.count)
+		row.count:SetText(a.count > 1 and a.count or "")
+		row.cells[1]:SetText(a.owner or "")
+	end)
+
+	function p:Update()
+		update()
+		UpdateForm()
+		if item and not job then p.refresh:Enable() else p.refresh:Disable() end
+	end
+
+	local function Market()
+		local found = {}
+		item.scanned = false
+		p.data = found
+		FauxScrollFrame_SetOffset(p.scroll, 0)
+		p.scroll:SetVerticalScroll(0)
+		local name = item.name
+		Scan(p, name, function(a)
+			if a.name == name then found[#found + 1] = a end
+		end, function(complete)
+			if found == p.data then p.Sort() end
+			-- never suggest a price from half a search
+			if complete and found == p.data then
+				item.scanned = true
+				if not ns.SellPrice(found, 1) then Status(p, "Nobody is selling this. Use the Auctions tab.") end
+				UpdateForm()
+			end
+		end)
+	end
+
+	function p:Reload()
+		if item then Market() end
+		p:Update()
+	end
+
+	-- called when the sell slot changes and when the tab is opened
+	function p:Item()
+		if post or job and job.buying then return end
+		local name, texture, count, quality = GetAuctionSellItemInfo()
+		if not name then
+			item = nil
+			p.data = {}
+			SetSlot(nil)
+			quantity:SetText("")
+			size:SetText("")
+			if job and job.panel == p then Stop() end
+			Status(p, "Drag an item into the slot.")
+		elseif not item or item.name ~= name then
+			local _, _, _, _, _, _, _, max = GetItemInfo(name)
+			item = { name = name, max = max or count, have = math.max(GetItemCount(name), count) }
+			SetSlot(texture, name, quality)
+			quantity:SetNumber(count)
+			size:SetNumber(count)
+			Market()
+		else
+			item.have = math.max(GetItemCount(name), count)
+			if not item.scanned and not (job and job.panel == p) then Market() end
+		end
+		p:Update()
+	end
+
+	p.poster = CreateFrame("Frame")
+	p.poster:Hide()
+	local function EndPost(problem)
+		if not post then return end
+		if problem then Log(("%s: the last stack of %d was not listed. %s"):format(post.name, post.count, problem)) end
+		post, item = nil, nil
+		p.poster:Hide()
+		StaticPopup_Hide("HAGGLETHORN_LIST")
+		if p:IsVisible() then p:Item() end
+	end
+
+	local function FindInBags(name)
+		for bag = 0, 4 do
+			for i = 1, GetContainerNumSlots(bag) do
+				local link = GetContainerItemLink(bag, i)
+				if link and GetItemInfo(link) == name and not select(3, GetContainerItemInfo(bag, i)) then
+					return bag, i
+				end
+			end
+		end
+	end
+
+	p.poster:SetScript("OnUpdate", function(_, elapsed)
+		post.time = post.time + elapsed
+		if post.time > 15 then return EndPost("The auction house did not answer.") end
+		-- give the bags a moment to catch up with the full stacks
+		if not post.ready or post.time < 0.5 then return end
+		if GetAuctionSellItemInfo() == post.name then
+			p.poster:Hide() -- wait for the click
+			StaticPopup_Show("HAGGLETHORN_LIST", ("%d x %s"):format(post.count, post.name), Money(post.price))
+		else
+			local bag, i = FindInBags(post.name)
+			if bag then
+				PickupContainerItem(bag, i)
+				ClickAuctionSellItemButton()
+				ClearCursor()
+			end
+		end
+	end)
+
+	StaticPopupDialogs.HAGGLETHORN_LIST = {
+		text = "List the last %s for %s?",
+		button1 = ACCEPT,
+		button2 = CANCEL,
+		OnAccept = function()
+			if GetAuctionSellItemInfo() ~= post.name then return EndPost("It left the slot.") end
+			StartAuction(post.price, post.price, post.duration, post.count, 1)
+			EndPost()
+		end,
+		OnCancel = function() EndPost("Cancelled.") end,
+		timeout = 0,
+		whileDead = 1,
+		hideOnEscape = 1,
+	}
+
+	function p:PostEvent(event, a, b)
+		if not post then return end
+		if event == "AUCTION_HOUSE_CLOSED" then
+			EndPost("The auction house was closed.")
+		elseif event == "AUCTION_MULTISELL_FAILURE" then
+			EndPost("Listing was interrupted.")
+		elseif event == "AUCTION_MULTISELL_UPDATE" then
+			post.ready, post.time = a == b, 0
+		elseif event == "CHAT_MSG_SYSTEM" and a == ERR_AUCTION_STARTED and post.batch == 1 then
+			post.ready, post.time = true, 0
+		end
+	end
+
+	p.editBoxes = { quantity, size }
+	p.buttons = { maxItems, maxStack, p.create, p.refresh, p.close }
+	p.dropdown, p.dropdownWidth = drop, 80
+	return p
+end
+
+---------------------------------------------------------------- tabs
+
+local function AddTab(label, panel)
+	local n = AuctionFrame.numTabs + 1
+	local tab = CreateFrame("Button", "AuctionFrameTab" .. n, AuctionFrame, "AuctionTabTemplate")
+	tab:SetID(n)
+	tab:SetText(label)
+	PanelTemplates_TabResize(tab, 0)
+	tab:SetPoint("TOPLEFT", _G["AuctionFrameTab" .. (n - 1)], "TOPRIGHT", -8, 0)
+	PanelTemplates_SetNumTabs(AuctionFrame, n)
+	PanelTemplates_EnableTab(AuctionFrame, n)
+	panel.tab = tab
+	return tab
+end
+
+local ART = "Interface\\AuctionFrame\\UI-AuctionFrame-"
+
+local function OnTab(self)
+	if job and self ~= job.panel.tab then Stop("Stopped.") end
+	for _, p in ipairs({ buy, sell }) do
+		if p.tab == self then
+			for i, part in ipairs(PARTS) do
+				_G["AuctionFrame" .. part]:SetTexture(ART .. p.art[i])
+			end
+			p:Show()
+			if p.Item then p:Item() end
+			p:Update()
+		else
+			p:Hide()
+		end
+	end
+end
+
+-- match ElvUI's auction house skin, when it is on
+local function Skin()
+	if not (ElvUI and AuctionFrame.backdrop) then return end
+	local S = ElvUI[1]:GetModule("Skins")
+	for _, p in ipairs({ buy, sell }) do
+		S:HandleTab(p.tab)
+		local prev = _G["AuctionFrameTab" .. (p.tab:GetID() - 1)]
+		p.tab:ClearAllPoints()
+		p.tab:SetPoint("TOPLEFT", prev, "TOPRIGHT", -15, 0)
+		-- the skinned window is 23px shorter and its content sits that much higher
+		p:SetPoint("TOPLEFT", 0, 23)
+		p.title:SetPoint("TOP", AuctionFrame, "TOP", 0, -5)
+		p.close:SetPoint("BOTTOMRIGHT", 66, 8)
+		for _, c in ipairs(p.checks or {}) do S:HandleCheckBox(c) end
+		S:HandleDropDownBox(p.dropdown, p.dropdownWidth)
+		for _, row in ipairs(p.rows) do
+			for _, t in ipairs(row.art) do t:Hide() end
+		end
+		for _, b in ipairs(p.buttons) do S:HandleButton(b, true) end
+		for _, e in ipairs(p.editBoxes) do S:HandleEditBox(e) end
+		for _, h in ipairs(p.headers) do h:StripTextures() end
+		S:HandleScrollBar(_G[p.scroll:GetName() .. "ScrollBar"])
+		for _, area in ipairs(p.areas) do
+			local back = CreateFrame("Frame", nil, p)
+			back:SetTemplate("Transparent")
+			back:SetFrameLevel(p:GetFrameLevel())
+			back:SetPoint("TOPLEFT", area[1], area[3])
+			back:SetPoint("BOTTOMRIGHT", area[2], 37)
+		end
+	end
+end
+
+local function Setup()
+	buy, sell = CreateBuy(), CreateSell()
+	local tabs = {}
+	for i = 1, AuctionFrame.numTabs do tabs[i] = _G["AuctionFrameTab" .. i] end
+	tabs[#tabs + 1] = AddTab("Buy", buy)
+	tabs[#tabs + 1] = AddTab("Sell", sell)
+	for _, tab in ipairs(tabs) do tab:HookScript("OnClick", OnTab) end
+	AuctionFrame:HookScript("OnHide", function() OnTab() end)
+
+	-- shift-click an item to search for it, as on the Browse tab
+	hooksecurefunc("ChatEdit_InsertLink", function(link)
+		local name = link and GetItemInfo(link)
+		if name and buy:IsVisible() and not ChatEdit_GetActiveWindow() then buy.searchBox:SetText(name) end
+	end)
+
+	local ok, err = pcall(Skin) -- a modified ElvUI must not break the addon
+	if not ok then geterrorhandler()(err) end
+end
+
+local BID_ERRORS = {}
+for _, key in ipairs({ "ERR_AUCTION_DATABASE_ERROR", "ERR_AUCTION_HIGHER_BID", "ERR_ITEM_NOT_FOUND", "ERR_AUCTION_BID_OWN", "ERR_NOT_ENOUGH_MONEY" }) do
+	if _G[key] then BID_ERRORS[_G[key]] = key end
+end
+
+local events = CreateFrame("Frame")
+events:RegisterEvent("AUCTION_HOUSE_SHOW")
+events:RegisterEvent("AUCTION_HOUSE_CLOSED")
+events:RegisterEvent("AUCTION_ITEM_LIST_UPDATE")
+events:RegisterEvent("NEW_AUCTION_UPDATE")
+events:RegisterEvent("CHAT_MSG_SYSTEM")
+events:RegisterEvent("UI_ERROR_MESSAGE")
+events:RegisterEvent("AUCTION_MULTISELL_UPDATE")
+events:RegisterEvent("AUCTION_MULTISELL_FAILURE")
+events:SetScript("OnEvent", function(_, event, msg, arg2)
+	if event == "AUCTION_HOUSE_SHOW" then
+		if not buy and AuctionFrame then Setup() end
+	elseif not buy then
+		return
+	elseif event == "AUCTION_HOUSE_CLOSED" then
+		Stop("")
+		sell:PostEvent(event)
+	elseif event == "AUCTION_ITEM_LIST_UPDATE" then
+		if job then job.answered = true end
+	elseif event == "NEW_AUCTION_UPDATE" then
+		if sell:IsVisible() then sell:Item() end
+	elseif job and job.state == "bid" then
+		if event == "CHAT_MSG_SYSTEM" and msg == ERR_AUCTION_BID_PLACED then
+			job.result(true)
+		elseif event == "UI_ERROR_MESSAGE" and BID_ERRORS[msg] == "ERR_NOT_ENOUGH_MONEY" then
+			Stop("Not enough money.")
+		elseif event == "UI_ERROR_MESSAGE" and BID_ERRORS[msg] then
+			job.result(false)
+		end
+	else
+		sell:PostEvent(event, msg, arg2)
+	end
+end)
