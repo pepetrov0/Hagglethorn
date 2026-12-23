@@ -1,7 +1,7 @@
 -- Self-check outside the game, not in the TOC: lua5.1 test.lua
 -- A fake auction house drives the real addon: tabs, search, buy and sell.
 local noop = function() end
-local frames, named = {}, {}
+local frames = {}
 
 local function Widget(name)
 	local w = { shown = true, scripts = {}, text = "", name_ = name }
@@ -24,8 +24,6 @@ local function Widget(name)
 	function w:SetTexture(t) self.texture = t end
 	function w:GetNumber() return tonumber(self.text) or 0 end
 	function w:GetName() return self.name_ end
-	function w:SetID(i) self.id = i end
-	function w:GetID() return self.id end
 	function w:Enable() self.enabled = true end
 	function w:Disable() self.enabled = false end
 	function w:CreateTexture() return Widget() end
@@ -38,7 +36,7 @@ function CreateFrame(_, name, _, template)
 	assert(name or template ~= "UIPanelButtonTemplate2", "UIPanelButtonTemplate2 needs a name")
 	local f = Widget(name)
 	frames[#frames + 1] = f
-	if name then named[name], _G[name] = f, f end
+	if name then _G[name] = f end
 	if template == "UICheckButtonTemplate" then _G[name .. "Text"] = Widget() end
 	if template == "FauxScrollFrameTemplate" then _G[name .. "ScrollBar"] = Widget() end
 	if template == "AuctionSortButtonTemplate" then _G[name .. "Arrow"] = Widget() end
@@ -64,11 +62,11 @@ local function Accept()
 end
 local function Click(name)
 	clicked = true
-	named[name].scripts.OnClick(named[name])
+	_G[name]:Click()
 	clicked = false
 end
 ITEM_QUALITY_COLORS = { [1] = { r = 1, g = 1, b = 1 } }
-NORMAL_FONT_COLOR, HIGHLIGHT_FONT_COLOR, ALL = ITEM_QUALITY_COLORS[1], ITEM_QUALITY_COLORS[1], "All"
+ALL = "All"
 GetCVarBool = noop
 RESET = "Reset"
 UnitLevel = function() return 80 end
@@ -80,12 +78,9 @@ ERR_AUCTION_BID_PLACED, ERR_ITEM_NOT_FOUND = "Bid accepted.", "Item not found."
 strtrim = function(s) return (s:gsub("^%s+", ""):gsub("%s+$", "")) end
 for _, fn in ipairs({ "PanelTemplates_EnableTab", "StaticPopup_Hide", "hooksecurefunc", "FauxScrollFrame_Update",
 	"FauxScrollFrame_SetOffset", "UIDropDownMenu_Initialize", "UIDropDownMenu_SetWidth", "UIDropDownMenu_SetText",
-	"MoneyInputFrame_SetOnValueChangedFunc", "ClearCursor", "PanelTemplates_TabResize", "FauxScrollFrame_OnVerticalScroll", "MoneyFrame_SetType", "MoneyFrame_Update",
+	"ClearCursor", "PanelTemplates_TabResize", "FauxScrollFrame_OnVerticalScroll", "MoneyFrame_SetType", "MoneyFrame_Update",
 	"FilterButton_SetType", "PlaySound", "SetCVar" }) do _G[fn] = noop end
 FauxScrollFrame_GetOffset = function() return 0 end
-MoneyInputFrame_SetCopper = function(f, c) f.copper = c end
-MoneyInputFrame_GetCopper = function(f) return f.copper or 0 end
-MoneyInputFrame_ResetMoney = function(f) f.copper = 0 end
 GetCoinTextureString = tostring
 GetMoney = function() return money end
 UnitName = function() return "Me" end
@@ -113,8 +108,9 @@ local function Matches()
 	return out
 end
 local events
+local function Fire(...) events.scripts.OnEvent(events, ...) end
 local asked
-QueryAuctionItems = function(name, ...) asked = { ... }; queried, page = name, asked[6]; events.scripts.OnEvent(events, "AUCTION_ITEM_LIST_UPDATE") end
+QueryAuctionItems = function(name, ...) asked = { ... }; queried, page = name, asked[6]; Fire("AUCTION_ITEM_LIST_UPDATE") end
 GetNumAuctionItems = function()
 	local n = #Matches()
 	return math.max(0, math.min(50, n - page * 50)), n
@@ -167,14 +163,14 @@ local function Run()
 		driver.scripts.OnUpdate(driver, 0.1)
 		if popup and popup.which == "HAGGLETHORN_BUY" then Accept() end
 		if #bids > before then
-			if lose then events.scripts.OnEvent(events, "UI_ERROR_MESSAGE", ERR_ITEM_NOT_FOUND)
-			else events.scripts.OnEvent(events, "CHAT_MSG_SYSTEM", ERR_AUCTION_BID_PLACED) end
+			if lose then Fire("UI_ERROR_MESSAGE", ERR_ITEM_NOT_FOUND)
+			else Fire("CHAT_MSG_SYSTEM", ERR_AUCTION_BID_PLACED) end
 		end
 	end
 	error("job never finished")
 end
 
-events.scripts.OnEvent(events, "AUCTION_HOUSE_SHOW")
+Fire("AUCTION_HOUSE_SHOW")
 assert(AuctionFrame.numTabs == 5)
 assert(not AuctionFrameTab1.shown and not AuctionFrameTab2.shown)
 assert(AuctionFrameTopLeft.texture == "Interface\\AuctionFrame\\UI-AuctionFrame-Browse-TopLeft") -- opens on Buy
@@ -185,11 +181,11 @@ for _, f in ipairs(frames) do if f.text == RESET then reset = f end end
 assert(reset.enabled == false)
 HagglethornSearch:SetText("x")
 assert(reset.enabled)
-reset.scripts.OnClick()
+reset:Click()
 assert(reset.enabled == false)
-HagglethornFilter1.scripts.OnClick(HagglethornFilter1)
+HagglethornFilter1:Click()
 assert(reset.enabled)
-reset.scripts.OnClick()
+reset:Click()
 assert(reset.enabled == false)
 
 -- buy: 60 pages' worth of other stacks in front of the cheap ones
@@ -198,9 +194,9 @@ house[#house + 1] = { "Copper Ore", 10, 1000, "B" }
 house[#house + 1] = { "Copper Ore", 5, 400, "C" }
 house[#house + 1] = { "Copper Ore", 5, 10, "Me" }
 house[#house + 1] = { "Copper Ore Bar", 1, 1, "A" }
-AuctionFrameTab4.scripts.OnClick(AuctionFrameTab4)
+AuctionFrameTab4:Click()
 HagglethornSearch:SetText("copper ore")
-HagglethornSearchButton.scripts.OnClick()
+HagglethornSearchButton:Click()
 Run()
 assert(asked[7] == nil and asked[8] == nil) -- unfiltered means nil, not 0
 HagglethornQuantity:SetNumber(12)
@@ -209,15 +205,22 @@ Click("HagglethornBuyButton")
 Run()
 assert(#bids == 2 and bids[1][3] + bids[2][3] == 1400)
 assert(log[#log]:find("Bought 15 x item:Copper Ore for 1400.", 1, true))
-for _, f in ipairs(frames) do -- the row drops the stacks just bought, and never counts my own
-	if rawget(f, "entry") and f.shown and f.entry.name == "Copper Ore" then
+local function Rows()
+	local out = {}
+	for _, f in ipairs(frames) do
+		if rawget(f, "entry") and f.shown then out[#out + 1] = f end
+	end
+	return out
+end
+for _, f in ipairs(Rows()) do -- the row drops the stacks just bought, and never counts my own
+	if f.entry.name == "Copper Ore" then
 		assert(f.entry.available == 60 and #f.entry.auctions == 60)
 	end
 end
 
 -- cancelling the question buys nothing
 house[#house + 1] = { "Copper Ore", 2, 100, "D" }
-HagglethornSearchButton.scripts.OnClick()
+HagglethornSearchButton:Click()
 Run()
 bids = {}
 HagglethornQuantity:SetNumber(1)
@@ -242,28 +245,22 @@ assert(#bids == 1 and log[#log]:find("Nothing bought.", 1, true))
 -- headers sort, and reverse on a second click
 house = { { "Ore B", 1, 100, "A" }, { "Ore A", 3, 900, "A" } }
 HagglethornSearch:SetText("ore")
-HagglethornSearchButton.scripts.OnClick()
+HagglethornSearchButton:Click()
 Run()
 local function First()
 	HagglethornQuantity:SetNumber(1)
-	local rowName
-	for _, f in ipairs(frames) do
-		if rawget(f, "entry") and f.shown then rowName = f.entry.name break end
-	end
-	return rowName
+	return Rows()[1].entry.name
 end
 assert(First() == "Ore A") -- same rarity: by name
-HagglethornBuyHeader5.scripts.OnClick()
+HagglethornBuyHeader5:Click()
 assert(First() == "Ore B")
-HagglethornBuyHeader5.scripts.OnClick()
+HagglethornBuyHeader5:Click()
 assert(First() == "Ore A")
 
 -- another item starts at 1 again, the same one keeps its quantity
 local rows = {}
-for _, f in ipairs(frames) do
-	if rawget(f, "entry") and f.shown then rows[f.entry.name] = f end
-end
-local function Pick(name) rows[name].scripts.OnClick(rows[name]) end
+for _, f in ipairs(Rows()) do rows[f.entry.name] = f end
+local function Pick(name) rows[name]:Click() end
 function IsModifiedClick() return false end
 Pick("Ore A")
 HagglethornQuantity:SetNumber(3)
@@ -273,26 +270,26 @@ Pick("Ore B")
 assert(HagglethornQuantity:GetNumber() == 1)
 
 -- a category can be searched without a name
-HagglethornFilter2.scripts.OnClick(HagglethornFilter2) -- Trade Goods
-HagglethornFilter4.scripts.OnClick(HagglethornFilter4) -- its Metal
+HagglethornFilter2:Click() -- Trade Goods
+HagglethornFilter4:Click() -- its Metal
 HagglethornSearch:SetText("")
-HagglethornSearchButton.scripts.OnClick()
+HagglethornSearchButton:Click()
 Run()
 assert(asked[4] == 2 and asked[5] == 2)
 
 -- sell: full stacks, then the rest as a smaller one, each 1% under the cheapest
 house = { { "Linen Cloth", 20, 2000, "A" }, { "Linen Cloth", 1, 300, "B" } }
 sellItem = "Linen Cloth"
-AuctionFrameTab5.scripts.OnClick(AuctionFrameTab5)
+AuctionFrameTab5:Click()
 assert(not HagglethornCreateButton.enabled) -- still checking prices
 Run()
 assert(HagglethornCreateButton.enabled)
 HagglethornSellQuantity:SetNumber(41) -- only 40
 assert(not HagglethornCreateButton.enabled)
 assert(HagglethornMaxItems.enabled) -- 10 in the slot, 40 in the bags
-HagglethornMaxItems.scripts.OnClick()
+HagglethornMaxItems:Click()
 assert(HagglethornSellQuantity:GetNumber() == 40 and not HagglethornMaxItems.enabled)
-HagglethornMaxStack.scripts.OnClick()
+HagglethornMaxStack:Click()
 assert(HagglethornStackSize:GetNumber() == 20 and not HagglethornMaxStack.enabled)
 HagglethornSellQuantity:SetNumber(25)
 HagglethornStackSize:SetNumber(10)
@@ -303,11 +300,11 @@ local poster
 for _, f in ipairs(frames) do if f.scripts.OnUpdate and f ~= driver and not rawget(f, "name_") then poster = f end end
 local function Tick() if poster.shown then poster.scripts.OnUpdate(poster, 0.6) end end
 sellItem = nil
-events.scripts.OnEvent(events, "NEW_AUCTION_UPDATE")
-events.scripts.OnEvent(events, "AUCTION_MULTISELL_UPDATE", 1, 2)
+Fire("NEW_AUCTION_UPDATE")
+Fire("AUCTION_MULTISELL_UPDATE", 1, 2)
 Tick()
 assert(#listed == 1 and not sellItem) -- not before the last full stack
-events.scripts.OnEvent(events, "AUCTION_MULTISELL_UPDATE", 2, 2)
+Fire("AUCTION_MULTISELL_UPDATE", 2, 2)
 Tick(); Tick()
 assert(#listed == 1 and popup.which == "HAGGLETHORN_LIST") -- asks first
 Accept()
@@ -315,24 +312,24 @@ assert(#listed == 2 and posted[1] == 495 and posted[4] == 5 and posted[5] == 1 a
 
 -- fewer than one stack: a single small auction
 sellItem = nil
-events.scripts.OnEvent(events, "NEW_AUCTION_UPDATE")
+Fire("NEW_AUCTION_UPDATE")
 sellItem = "Linen Cloth"
-events.scripts.OnEvent(events, "NEW_AUCTION_UPDATE")
+Fire("NEW_AUCTION_UPDATE")
 Run()
 HagglethornSellQuantity:SetNumber(3)
 HagglethornStackSize:SetNumber(20)
 Click("HagglethornCreateButton")
 assert(#listed == 3 and posted[1] == 297 and posted[4] == 3 and posted[5] == 1)
 sellItem = nil
-events.scripts.OnEvent(events, "NEW_AUCTION_UPDATE")
+Fire("NEW_AUCTION_UPDATE")
 assert(not HagglethornCreateButton.enabled)
 
 -- leaving mid-search lists nothing; coming back searches again
 sellItem = "Linen Cloth"
-events.scripts.OnEvent(events, "NEW_AUCTION_UPDATE")
-AuctionFrameTab1.scripts.OnClick(AuctionFrameTab1)
+Fire("NEW_AUCTION_UPDATE")
+AuctionFrameTab1:Click()
 assert(not driver.shown and not HagglethornCreateButton.enabled)
-AuctionFrameTab5.scripts.OnClick(AuctionFrameTab5)
+AuctionFrameTab5:Click()
 Run()
 assert(HagglethornCreateButton.enabled)
 -- the ElvUI skin runs against a second copy of the addon without raising anything
@@ -350,5 +347,5 @@ function CreateFrame(...)
 end
 assert(loadfile("Hagglethorn.lua"))("Hagglethorn", {})
 events = frames[#frames]
-events.scripts.OnEvent(events, "AUCTION_HOUSE_SHOW")
+Fire("AUCTION_HOUSE_SHOW")
 print("ok")
