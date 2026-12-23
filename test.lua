@@ -62,10 +62,13 @@ function MoneyInputFrame_SetCopper(f, v) f.copper = v; f.changed() end
 function MoneyInputFrame_SetOnValueChangedFunc(f, fn) f.changed = fn end
 function PanelTemplates_SetNumTabs(f, n) f.numTabs = n end
 
+local noPopup
+local clock = 0
+GetTime = function() return clock end
 local log, popup, posted, money = {}, nil, nil, 100000
 DEFAULT_CHAT_FRAME = { AddMessage = function(_, m) log[#log + 1] = m end }
 StaticPopupDialogs = {}
-StaticPopup_Show = function(which, a, b, data) popup = { which = which, data = data } end
+StaticPopup_Show = function(which, a, b, data) if noPopup then return end popup = { which = which, data = data } return popup end
 local clicked = false
 local function Accept()
 	local dialog, data = StaticPopupDialogs[popup.which], popup.data
@@ -173,6 +176,8 @@ local picks, got, cost = ns.Plan(Item({ 20, 2000 }, { 1, 50 }), 2)
 assert(#picks == 1 and got == 20 and cost == 2000) -- the large stack covers it alone
 picks, got, cost = ns.Plan(Item({ 1000, 2000000000 }), 1)
 assert(got == 1000 and cost == 2000000000) -- the largest stack and price survive packing
+picks, got, cost = ns.Plan({ auctions = { ns.Pack(1000, 2147483647, 2047) } }, 1)
+assert(got == 1000 and cost == 2147483647) -- with the page as well
 -- cheapest per unit first, however small the difference
 picks, got, cost = ns.Plan(Item({ 20, 200000 }, { 1, 9900 }, { 1, 9800 }), 22)
 assert(#picks == 3 and picks[1] == ns.Pack(1, 9800) and picks[2] == ns.Pack(1, 9900) and got == 22 and cost == 219700)
@@ -309,7 +314,7 @@ bids, lose = {}, 1
 HagglethornQuantity:SetNumber(3)
 Click("HagglethornBuyButton")
 Run()
-assert(#bids == 3 and log[#log]:find("Bought 3 x item:1:Copper Ore for 600.", 1, true))
+assert(#bids == 4 and bids[1][3] == 100 and log[#log]:find("Bought 3 x item:1:Copper Ore for 1500.", 1, true))
 
 -- nor does one that is gone before we get to it
 house[#house + 1] = { "Copper Ore", 2, 100, "D" }
@@ -507,8 +512,97 @@ CanSendAuctionQuery = function() return true end
 driver.scripts.OnUpdate(driver, 0.1) -- page 2 asked
 CanSendAuctionQuery = function() return false end
 driver.scripts.OnUpdate(driver, 16)
+assert(driver.shown) -- asks for the page once more
+CanSendAuctionQuery = function() return true end
+driver.scripts.OnUpdate(driver, 0.1)
+CanSendAuctionQuery = function() return false end
+driver.scripts.OnUpdate(driver, 16)
 CanSendAuctionQuery = function() return true end
 assert(not driver.shown and log[#log]:find("did not answer", 1, true) and not HagglethornBuyButton.enabled)
+local function Incomplete()
+	for _, f in ipairs(labels) do if f.text:find("Incomplete results", 1, true) then return true end end
+	return false
+end
+assert(Incomplete())
+Rows()[1]:Click()
+assert(HagglethornBuyButton.enabled) -- buying from it is allowed
+HagglethornSearchButton:Click()
+Run()
+assert(not Incomplete())
+
+-- one lost answer is made up for by the retry
+HagglethornSearchButton:Click()
+driver.scripts.OnUpdate(driver, 0.1)
+CanSendAuctionQuery = function() return false end
+driver.scripts.OnUpdate(driver, 16)
+CanSendAuctionQuery = function() return true end
+Run()
+assert(not Incomplete() and Rows()[1].entry.available == 60)
+
+-- a search the game never lets out gives up
+CanSendAuctionQuery = function() return false end
+HagglethornSearchButton:Click()
+driver.scripts.OnUpdate(driver, 59)
+assert(driver.shown)
+driver.scripts.OnUpdate(driver, 2)
+CanSendAuctionQuery = function() return true end
+assert(not driver.shown and log[#log]:find("not taking searches", 1, true))
+
+-- a page waits one second for missing seller names
+house[1][4] = nil
+HagglethornSearchButton:Click()
+driver.scripts.OnUpdate(driver, 0.1)
+driver.scripts.OnUpdate(driver, 0.5)
+assert(asked[6] == 0)
+driver.scripts.OnUpdate(driver, 0.6)
+driver.scripts.OnUpdate(driver, 0.1)
+assert(asked[6] == 1)
+Run()
+house[1][4] = "A"
+
+-- a question the game refuses to show ends the purchase
+noPopup = true
+Click("HagglethornBuyButton")
+Run()
+noPopup = false
+assert(log[#log - 1]:find("could not be shown", 1, true) and HagglethornSearchButton.enabled)
+
+-- buying goes straight to the page of the cheapest
+local function BuyOne(change)
+	HagglethornSearchButton:Click()
+	Run()
+	change()
+	local pages, query = {}, QueryAuctionItems
+	QueryAuctionItems = function(...) pages[#pages + 1] = select(7, ...) query(...) end
+	bids = {}
+	before = #log
+	HagglethornQuantity:SetNumber(1)
+	Click("HagglethornBuyButton")
+	Run()
+	QueryAuctionItems = query
+	return table.concat(pages, " ")
+end
+for i = 1, 200 do house[i] = { "Copper Ore", 1, 500, "A" } end
+house[151] = { "Copper Ore", 1, 100, "B" }
+assert(BuyOne(noop) == "3" and bids[1][3] == 100)
+-- one that moved to an earlier page is still found
+house[151] = { "Copper Ore", 1, 100, "B" }
+assert(BuyOne(function() table.remove(house, 1) end) == "3 2" and bids[1][3] == 100 and #log == before + 1)
+-- or to a later one
+table.insert(house, 100, { "Copper Ore", 1, 100, "B" })
+assert(BuyOne(function() table.insert(house, 1, { "Copper Ore", 1, 500, "A" }) end) == "1 0 2" and bids[1][3] == 100)
+table.remove(house, 1)
+-- one that is gone: the pages next to it, then every other page once, then the next cheapest
+table.insert(house, 60, { "Copper Ore", 1, 100, "B" })
+local walked = BuyOne(function() table.remove(house, 60) end)
+assert(walked:find("^1 0 2 3 %d$") and bids[1][3] == 500 and log[before + 1]:find("already gone", 1, true))
+-- the last page is no longer there
+for i = #house, 1, -1 do house[i] = nil end
+for i = 1, 50 do house[i] = { "Copper Ore", 1, 500, "A" } end
+house[51] = { "Copper Ore", 1, 100, "B" }
+assert(BuyOne(function() table.remove(house, 1) end) == "1 0" and bids[1][3] == 100)
+house = {}
+for i = 1, 60 do house[i] = { "Copper Ore", 1, 500, "A" } end
 
 -- another addon's query mid-search never ends up in the results
 house[61] = { "Junk", 1, 1, "A" }
@@ -591,6 +685,12 @@ assert(not Warned() and HagglethornUnitPrice.copper == 99)
 MoneyInputFrame_SetCopper(HagglethornUnitPrice, 500)
 AuctionFrameTab4:Click()
 AuctionFrameTab5:Click()
+assert(HagglethornUnitPrice.copper == 500 and not driver.shown)
+clock = clock + 61 -- an old suggestion is checked again, the typed price stays
+AuctionFrameTab4:Click()
+AuctionFrameTab5:Click()
+assert(driver.shown)
+Run()
 assert(HagglethornUnitPrice.copper == 500)
 Click("HagglethornCreateButton")
 assert(posted[1] == 10000)
@@ -607,6 +707,18 @@ HagglethornSellRefresh:Click()
 Run()
 assert(HagglethornUnitPrice.copper == 99)
 
+-- a refused question gives up on the last stack instead of blocking Sell
+Sell("Linen Cloth", { { "Linen Cloth", 1, 100, "A" } }, 0)
+HagglethornSellQuantity:SetNumber(25)
+Click("HagglethornCreateButton")
+Fire("CHAT_MSG_SYSTEM", ERR_AUCTION_STARTED)
+noPopup = true
+Tick()
+noPopup = false
+assert(not poster.shown and log[#log]:find("was not listed", 1, true))
+Run()
+assert(HagglethornCreateButton.enabled)
+
 -- clicking an auction goes 10 copper per unit under it; one without a buyout does nothing
 Sell("Linen Cloth", { { "Linen Cloth", 1, 100, "A" }, { "Linen Cloth", 2, 1000, "B" }, { "Linen Cloth", 3, 0, "C" }, { "Linen Cloth", 4, 20, "D" } }, 0)
 local function ClickStack(count)
@@ -621,6 +733,14 @@ Click("HagglethornCreateButton")
 assert(posted[1] == 9800)
 ClickStack(4)
 assert(HagglethornUnitPrice.copper == 1) -- never below 1 copper
+
+-- what is in the box is what gets listed: above the cheapest, and also when typing ends on the suggested number
+Sell("Linen Cloth", { { "Linen Cloth", 1, 100, "A" } }, 0)
+for _, typed in ipairs({ 9, 99, 250, 99 }) do
+	MoneyInputFrame_SetCopper(HagglethornUnitPrice, typed)
+	Click("HagglethornCreateButton")
+	assert(posted[1] == typed * 20 and posted[2] == typed * 20)
+end
 
 -- nobody is selling: a typed price is enough, and the next item does not inherit it
 Sell("Rare Thing", {}, 0)

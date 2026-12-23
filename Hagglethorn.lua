@@ -13,10 +13,13 @@ local function ItemId(link) return link and link:match("item:(%d+)") end
 ---------------------------------------------------------------- pricing
 
 -- Buy keeps each buyable stack as one number, so a scan allocates nothing per auction
-local function Pack(count, buyout) return buyout * 2048 + count end -- stacks are at most 1000
+-- page: where the scan saw it. Stacks are at most 1000, and all three just fit in the 53 bits a number holds exactly
+local function Pack(count, buyout, page) return (buyout * 2048 + math.min(page or 0, 2047)) * 2048 + count end
 local function Unpack(v)
 	local count = v % 2048
-	return count, (v - count) / 2048
+	v = (v - count) / 2048
+	local page = v % 2048
+	return count, (v - page) / 2048, page
 end
 ns.Pack = Pack
 
@@ -148,7 +151,7 @@ local function Start(j)
 	if Buying() then return end
 	j.filter = j.filter or {}
 	job = j
-	Ask(j, 0)
+	Ask(j, j.page or 0)
 	driver:Show()
 	Refresh()
 end
@@ -164,6 +167,7 @@ end
 
 local function Deliver(j)
 	local shown, total = GetNumAuctionItems("list")
+	j.retried = nil
 	j.onPage(j, shown, math.ceil(total / PAGE))
 end
 
@@ -176,11 +180,20 @@ driver:SetScript("OnUpdate", function(_, elapsed)
 			local q = j.filter
 			QueryAuctionItems(j.query, q.min, q.max, q.slot, q.class, q.subclass, j.page, q.usable, q.quality)
 			j.state = "wait"
+		elseif j.time > 60 then
+			Fail("The auction house is not taking searches.")
 		end
 	elseif j.state == "wait" and j.answered and CanSendAuctionQuery() then
-		if j.time >= 3 or Arrived() then Deliver(j) end
+		if j.time >= 1 or Arrived() then Deliver(j) end
 	elseif j.state ~= "confirm" and j.time > 15 then
-		if j.state == "bid" then j.result(nil) else Fail("The auction house did not answer.") end
+		if j.state == "bid" then
+			j.result(nil)
+		elseif j.retried then
+			Fail("The auction house did not answer.")
+		else
+			j.retried = true
+			Ask(j, j.page)
+		end
 	end
 end)
 
@@ -211,14 +224,14 @@ rival:SetScript("OnUpdate", function(self, elapsed)
 	if sell:IsVisible() then sell:Item() end -- its price check may have been waiting
 end)
 
--- reads every page of a query, handing each row's index to `each`
+-- reads every page of a query, handing each row's index and page to `each`
 local function Scan(panel, query, each, done, filter)
 	FauxScrollFrame_SetOffset(panel.scroll, 0)
 	panel.scroll:SetVerticalScroll(0)
 	Start({
 		panel = panel, query = query, done = done, filter = filter,
 		onPage = function(j, shown, pages)
-			for i = 1, shown do each(i) end
+			for i = 1, shown do each(i, j.page) end
 			if j.page + 1 < pages then
 				Status(panel, ("Searching... page %d of %d"):format(j.page + 2, pages))
 				Ask(j, j.page + 1)
@@ -257,29 +270,36 @@ local function Purchase(item, want)
 	local j = { panel = buy, query = item.name, buying = true }
 	local unsure -- a bid was never answered
 	local found -- the auction being asked about: its row on the page and which pick it fills
+	local tried = {} -- pages without a pick since the last bid
 	local function Pick()
 		picks = ns.Plan(item, want - units)
 	end
-	-- a pick was gone: cover what is still missing with the next cheapest, which may be on an earlier page
+	local function PageOf(p) return (select(3, Unpack(p))) end
+	-- to where the cheapest pick was last seen
+	local function Next()
+		tried = {}
+		Ask(j, PageOf(picks[1]))
+	end
+	-- a pick was gone: cover what is still missing with the next cheapest
 	local function Repick()
 		Pick()
 		if #picks == 0 then return Stop("") end
 		Log("An auction was already gone. Trying the next cheapest, check the price.")
-		Ask(j, 0)
+		Next()
 	end
 	j.onPage = function(_, shown, pages)
 		local me = UnitName("player")
+		local wanted = {} -- the first pick of each stack size and price
+		for i = #picks, 1, -1 do
+			local count, buyout = Unpack(picks[i])
+			wanted[Pack(count, buyout)] = i
+		end
 		found = nil -- the cheapest pick on this page
 		for row = 1, shown do
 			local name, _, count, _, _, _, _, _, buyout, _, _, owner = GetAuctionItemInfo("list", row)
 			if name == item.name and owner ~= me and ItemId(GetAuctionItemLink("list", row)) == item.id then
-				local v = Pack(count, buyout or 0)
-				for i = 1, found and found.pick - 1 or #picks do
-					if v == picks[i] then
-						found = { index = row, pick = i }
-						break
-					end
-				end
+				local i = wanted[Pack(count, buyout or 0)]
+				if i and not (found and found.pick <= i) then found = { index = row, pick = i } end
 			end
 		end
 		if found then
@@ -287,12 +307,30 @@ local function Purchase(item, want)
 			local count, buyout = Unpack(picks[found.pick])
 			local progress = ("%d of %d"):format(done + 1, done + #picks)
 			buy.strip:SetText("Buying " .. progress)
-			StaticPopup_Show("HAGGLETHORN_BUY",
+			if not StaticPopup_Show("HAGGLETHORN_BUY",
 				("Buy %d x %s for %s?"):format(count, item.link or item.name, Money(buyout)),
-				"Auction " .. progress, j)
+				"Auction " .. progress, j) then
+				Fail("The question could not be shown. Close other popups and try again.")
+			end
 			return
 		end
-		if j.page + 1 < pages then return Ask(j, j.page + 1) end
+		tried[j.page] = true
+		if pages == 0 then pages = j.page end -- past the end
+		local function Look(page)
+			if tried[page] or page < 0 or page >= pages then return false end
+			buy.strip:SetText(("Looking on page %d of %d"):format(page + 1, pages))
+			Ask(j, page)
+			return true
+		end
+		-- where each pick was seen, one page before and one after
+		for _, p in ipairs(picks) do
+			local page = PageOf(p)
+			if Look(page) or Look(page - 1) or Look(page + 1) then return end
+		end
+		-- then all others, backwards: sold auctions move the ones behind them to earlier pages
+		for back = 1, pages do
+			if Look((j.page - back) % pages) then return end
+		end
 		for _, p in ipairs(picks) do Remove(item, p) end
 		Repick()
 	end
@@ -325,7 +363,7 @@ local function Purchase(item, want)
 		buy:Update()
 		if j.stop then return Stop(j.stop) end
 		if not bought then return Repick() end
-		if #picks == 0 then Stop("") else Ask(j, j.page) end
+		if #picks == 0 then Stop("") else Next() end
 	end
 	j.done = function()
 		if units > 0 then
@@ -335,6 +373,7 @@ local function Purchase(item, want)
 		end
 	end
 	Pick()
+	j.page = PageOf(picks[1])
 	Start(j)
 	buy.strip:SetText("Buying...")
 end
@@ -775,16 +814,16 @@ local function CreateBuy()
 			-- an empty search would page through the whole auction house
 			if text == "" and not class then
 				Stop("")
-				p.data, selected = {}, nil
+				p.data, selected, p.incomplete = {}, nil, nil
 				p:Update()
 				return Status(p, "Type a name or pick a category.")
 			end
 			term, filter = text, wanted
 		end
-		selected = nil
+		selected, p.incomplete = nil, nil
 		local items, byKey, me = {}, {}, UnitName("player")
 		p.data = items
-		Scan(p, term, function(i)
+		Scan(p, term, function(i, page)
 			local name, texture, count, quality, usable, level, _, _, buyout, _, _, owner = GetAuctionItemInfo("list", i)
 			if not name then return end
 			local link = GetAuctionItemLink("list", i)
@@ -798,11 +837,12 @@ local function CreateBuy()
 				items[#items + 1] = item
 			end
 			if buyout and buyout > 0 and owner ~= me then
-				item.auctions[#item.auctions + 1] = Pack(count, buyout)
+				item.auctions[#item.auctions + 1] = Pack(count, buyout, page)
 				item.available, item.dirty = item.available + count, true
 			end
 		end, function(complete)
 			p.Sort()
+			p.incomplete = not complete
 			if not complete then return end
 			if #items == 0 then Status(p, BROWSE_NO_RESULTS) end
 			-- an exact match needs no click, unless several items share the name
@@ -907,6 +947,7 @@ local function CreateBuy()
 		update()
 		UpdateForm()
 		if #p.data > 0 and not job then Status(p) end
+		p.title:SetText(p.incomplete and #p.data > 0 and "Buy Auctions - |cffff2020Incomplete results|r" or "Buy Auctions")
 		SetEnabled(p.refresh, term and not job and not Busy())
 		SetEnabled(p.searchButton, not Buying() and not Busy())
 	end
@@ -1121,7 +1162,7 @@ local function CreateSell()
 	size:SetScript("OnTextChanged", UpdateForm)
 	MoneyInputFrame_SetOnValueChangedFunc(price, function()
 		local typed = MoneyInputFrame_GetCopper(price)
-		if item and typed ~= shown then item.price = typed end
+		if item and (item.price or typed ~= shown) then item.price = typed end
 		UpdateForm()
 	end)
 
@@ -1190,7 +1231,7 @@ local function CreateSell()
 			p.Sort()
 			-- never suggest a price from half a search
 			if complete then
-				item.scanned = true
+				item.scanned = GetTime()
 				item.best, item.cut = ns.Undercut(found, UnitName("player"))
 				if not item.best then Status(p, "Nobody is selling this. Enter a unit price.") end
 			end
@@ -1226,7 +1267,8 @@ local function CreateSell()
 			Market()
 		else
 			item.have = math.max(GetItemCount(link or name), count)
-			if not item.scanned and not (job and job.panel == p) then Market() end
+			-- a suggestion is good for a minute
+			if not (item.scanned and GetTime() - item.scanned < 60) and not (job and job.panel == p) then Market() end
 		end
 		p:Update()
 	end
@@ -1260,7 +1302,9 @@ local function CreateSell()
 		if not post.ready or post.time < 0.5 then return end
 		if GetAuctionSellItemInfo() == post.name then
 			p.poster:Hide() -- wait for the click
-			StaticPopup_Show("HAGGLETHORN_LIST", ("%d x %s"):format(post.count, post.name), Money(post.price))
+			if not StaticPopup_Show("HAGGLETHORN_LIST", ("%d x %s"):format(post.count, post.name), Money(post.price)) then
+				EndPost("The question could not be shown.")
+			end
 		else
 			local bag, i = FindInBags(post.name, post.id)
 			if bag then
@@ -1572,7 +1616,7 @@ events:SetScript("OnEvent", function(_, event, msg, arg2)
 		Stop("")
 		sell:PostEvent(event)
 	elseif event == "AUCTION_ITEM_LIST_UPDATE" then
-		if job then job.answered = true end
+		if job and not job.answered then job.answered, job.time = true, 0 end -- names get a second from here
 	elseif event == "NEW_AUCTION_UPDATE" then
 		if sell:IsVisible() then sell:Item() end
 	else

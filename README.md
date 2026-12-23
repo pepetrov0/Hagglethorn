@@ -25,9 +25,11 @@ With it enabled you cannot place bids or see the auctions you have bid on. Buy p
 
 1. Type an item name (or shift-click an item), or pick a category, and click **Search**. Level, rarity and usable filters narrow the search.
 2. Pick the item and enter a quantity in the bottom bar. You see the total before you buy. Click a column header to sort, and again to reverse.
-3. Click **Buy**, then **Accept** for each auction. The game requires a click for every purchase. Stacks are chosen to cover the quantity you asked for at the best overall cost. If one is already gone, the rest is planned again, so check the price before you accept.
+3. Click **Buy**, then **Accept** for each auction. The game requires a click for every purchase. Stacks are chosen to cover the quantity you asked for at the best overall cost. If one is not where it was, the pages before and after are checked, then all the others. If it is gone, the rest is planned again, so check the price before you accept.
 
 Stacks can't be split, so you may get more than you asked for. The bottom bar shows how many you will get. Extra units count as worth half the cheapest price per unit, so a larger stack is only chosen when it is a bargain or nothing else covers the quantity. Your own auctions are skipped. Purchases arrive by mail. Leaving the tab stops the buying.
+
+If the auction house stops answering during a search, the title says **Incomplete results**. You can still buy, but cheaper auctions may be missing; **Refresh** searches again.
 
 While another addon is searching the auction house, searching, refreshing and buying are greyed out; hover over a button to see why. Sell checks its price as soon as the other addon is done.
 
@@ -39,7 +41,7 @@ While another addon is searching the auction house, searching, refreshing and bu
 
 Items are listed in full stacks, and any remainder as one smaller stack, which you confirm with **Accept** once the full ones are up.
 
-The suggested price is 1% under the cheapest buyout per unit but never more than 10 copper under, or equal to it if the cheapest is yours. The starting bid equals the buyout. If nobody is selling the item, enter a unit price yourself. **Refresh** checks the market again and brings the suggestion back.
+The suggested price is 1% under the cheapest buyout per unit but never more than 10 copper under, or equal to it if the cheapest is yours. The starting bid equals the buyout. If nobody is selling the item, enter a unit price yourself. **Refresh** checks the market again and brings the suggestion back. A suggestion older than a minute is checked again when you return to the tab.
 
 Nothing is listed for less than a vendor pays: a lower price is raised to the vendor price, with a warning. The auction house also takes a cut of the sale, so a vendor is then the better deal.
 
