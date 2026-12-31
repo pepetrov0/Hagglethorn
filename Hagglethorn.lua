@@ -1342,6 +1342,13 @@ end
 
 local ART = "Interface\\AuctionFrame\\UI-AuctionFrame-"
 
+-- the client can leave a panel no higher than the window, which then takes every click
+local function Lift(frame, by)
+	local level, children = frame:GetFrameLevel(), { frame:GetChildren() }
+	for _, child in ipairs(children) do Lift(child, by) end
+	frame:SetFrameLevel(level + by) -- last, so it cannot move children not yet read
+end
+
 local function OnTab(self)
 	if job and self ~= job.panel.tab then Stop("Stopped.") end
 	-- while on, the game puts a right-clicked bag item in the sell slot instead of using it; Auctions sets its own
@@ -1352,6 +1359,8 @@ local function OnTab(self)
 				_G["AuctionFrame" .. part]:SetTexture(ART .. p.art[i])
 			end
 			p:Show()
+			local by = AuctionFrame:GetFrameLevel() + 1 - p:GetFrameLevel()
+			if by > 0 then Lift(p, by) end
 			if p.Item then p:Item() end
 			p:Update()
 		else

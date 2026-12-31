@@ -35,15 +35,20 @@ local function Widget(name)
 		labels[#labels + 1] = Widget()
 		return labels[#labels]
 	end
+	w.level, w.children = 0, {}
+	function w:GetFrameLevel() return self.level end
+	function w:SetFrameLevel(l) self.level = l end
+	function w:GetChildren() return (table.unpack or unpack)(self.children) end
 	return setmetatable(w, { __index = function() return noop end })
 end
 
 local sellItem, sellId, vendor = nil, 1, 0
-function CreateFrame(_, name, _, template)
+function CreateFrame(_, name, parent, template)
 	-- this template looks its textures up by name
 	assert(name or template ~= "UIPanelButtonTemplate2", "UIPanelButtonTemplate2 needs a name")
 	local f = Widget(name)
 	frames[#frames + 1] = f
+	if parent and parent.children then parent.children[#parent.children + 1] = f end
 	if name then _G[name] = f end
 	if template == "GameTooltipTemplate" then function f:GetItem() return sellItem, "item:" .. sellId .. ":" .. sellItem end end
 	if template == "UICheckButtonTemplate" then _G[name .. "Text"] = Widget() end
@@ -234,9 +239,11 @@ local function Run()
 	error("job never finished")
 end
 
+AuctionFrame.level = 99 -- and the addon's frames end up below it
 Fire("AUCTION_HOUSE_SHOW")
 assert(AuctionFrame.numTabs == 5)
 local arrange = frames[4] -- the Buy panel
+assert(arrange.level == 100 and arrange.children[1].level > 99) -- lifted above the window, or it takes every click
 assert(not AuctionFrameTab1.shown and not AuctionFrameTab2.shown)
 assert(AuctionFrameTopLeft.texture == "Interface\\AuctionFrame\\UI-AuctionFrame-Browse-TopLeft") -- opens on Buy
 
