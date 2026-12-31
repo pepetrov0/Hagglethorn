@@ -36,6 +36,7 @@ local function Widget(name)
 		return labels[#labels]
 	end
 	w.level, w.children = 0, {}
+	function w:GetParent() return self.parent end
 	function w:GetFrameLevel() return self.level end
 	function w:SetFrameLevel(l) self.level = l end
 	function w:GetChildren() return (table.unpack or unpack)(self.children) end
@@ -48,6 +49,7 @@ function CreateFrame(_, name, parent, template)
 	assert(name or template ~= "UIPanelButtonTemplate2", "UIPanelButtonTemplate2 needs a name")
 	local f = Widget(name)
 	frames[#frames + 1] = f
+	f.parent = parent
 	if parent and parent.children then parent.children[#parent.children + 1] = f end
 	if name then _G[name] = f end
 	if template == "GameTooltipTemplate" then function f:GetItem() return sellItem, "item:" .. sellId .. ":" .. sellItem end end

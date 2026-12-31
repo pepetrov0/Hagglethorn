@@ -1342,11 +1342,21 @@ end
 
 local ART = "Interface\\AuctionFrame\\UI-AuctionFrame-"
 
--- the client can leave a panel no higher than the window, which then takes every click
-local function Lift(frame, by)
-	local level, children = frame:GetFrameLevel(), { frame:GetChildren() }
-	for _, child in ipairs(children) do Lift(child, by) end
-	frame:SetFrameLevel(level + by) -- last, so it cannot move children not yet read
+-- 3.3.5 can leave children beneath their parent: take the leader's strata and level (one up
+-- if it is the parent) and restack them all. leader == frame restacks in place.
+local function Follow(frame, leader)
+	local function Place(f, strata, level)
+		local old, children, offsets = f:GetFrameLevel(), { f:GetChildren() }, {}
+		for i, child in ipairs(children) do -- read before moving anything
+			offsets[i] = child:GetFrameLevel() - old
+			-- backdrops (ElvUI's, or marked .below) belong underneath
+			if child ~= f.backdrop and not child.below then offsets[i] = math.max(offsets[i], 1) end
+		end
+		f:SetFrameStrata(strata)
+		f:SetFrameLevel(level)
+		for i, child in ipairs(children) do Place(child, strata, math.max(level + offsets[i], 0)) end
+	end
+	Place(frame, leader:GetFrameStrata(), leader:GetFrameLevel() + (frame:GetParent() == leader and 1 or 0))
 end
 
 local function OnTab(self)
@@ -1359,8 +1369,7 @@ local function OnTab(self)
 				_G["AuctionFrame" .. part]:SetTexture(ART .. p.art[i])
 			end
 			p:Show()
-			local by = AuctionFrame:GetFrameLevel() + 1 - p:GetFrameLevel()
-			if by > 0 then Lift(p, by) end
+			Follow(p, AuctionFrame)
 			if p.Item then p:Item() end
 			p:Update()
 		else
@@ -1386,6 +1395,7 @@ local function Skin()
 		local back = CreateFrame("Frame", nil, p)
 		back:SetTemplate("Transparent")
 		back:SetFrameLevel(p:GetFrameLevel() - 1)
+		back.below = true
 		back:Point("TOPLEFT", left, top)
 		back:Point("BOTTOMRIGHT", right, 60)
 		return back
